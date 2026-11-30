@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import 'dart:math' as math show Random, min;
+import 'dart:math' as math show min, sqrt;
 import 'dart:typed_data';
+
+import 'package:collection/collection.dart';
 
 import '../utils/color_utils.dart';
 
 import 'quantizer.dart';
-import 'src/point_provider.dart';
+import 'src/java_random.dart';
 import 'src/lab_lut.dart';
 import 'src/pixel_counts.dart';
+import 'src/point_provider.dart';
 import 'src/point_provider_lab.dart';
 
 class DistanceAndIndex implements Comparable<DistanceAndIndex> {
@@ -29,20 +32,20 @@ class DistanceAndIndex implements Comparable<DistanceAndIndex> {
 
   DistanceAndIndex(this.distance, this.index);
 
+  // Same order as Java's Double.compareTo.
   @override
-  int compareTo(DistanceAndIndex other) {
-    if (distance < other.distance) {
-      return -1;
-    } else if (distance > other.distance) {
-      return 1;
-    } else {
-      return 0;
-    }
-  }
+  int compareTo(DistanceAndIndex other) => distance.compareTo(other.distance);
 }
 
 class QuantizerWsmeans {
   static const debug = false;
+
+  /// The seed of the random number generator, the same as in the Java and
+  /// Kotlin libraries.
+  static const _randomSeed = 0x42688;
+
+  /// A point moves to another cluster only if it is this much closer to it.
+  static const _minMovementDistance = 3.0;
 
   static void debugLog(String log) {
     if (debug) {
@@ -55,14 +58,18 @@ class QuantizerWsmeans {
     int maxColors, {
     List<int> startingClusters = const [],
     PointProvider pointProvider = const PointProviderLab(),
-    int maxIterations = 5,
+    int maxIterations = 10,
     bool returnInputPixelToClusterPixel = false,
   }) {
-    // The common case, k-means in L*a*b*, runs on flat typed arrays. It gives
-    // exactly the same result as the general code below.
-    if (identical(pointProvider, const PointProviderLab()) && maxColors > 0) {
-      final pixels =
-          inputPixels is List<int> ? inputPixels : inputPixels.toList();
+    // The common case, k-means in L*a*b* from starting clusters, runs on flat
+    // typed arrays. It gives exactly the same result as the general code
+    // below.
+    if (identical(pointProvider, const PointProviderLab()) &&
+        startingClusters.isNotEmpty &&
+        maxColors > 0) {
+      final pixels = inputPixels is List<int>
+          ? inputPixels
+          : inputPixels.toList();
       final pixelCounts = PixelCounts.tryCount(pixels);
       if (pixelCounts != null) {
         return _quantizeLab(
@@ -75,6 +82,11 @@ class QuantizerWsmeans {
       }
       inputPixels = pixels;
     }
+
+    // Uses a seeded random number generator to ensure consistent results. It
+    // gives the same values as java.util.Random(0x42688) in the Java and
+    // Kotlin libraries.
+    final random = JavaRandom(_randomSeed);
 
     final pixelToCount = <int, int>{};
     final points = <List<double>>[];
@@ -101,12 +113,16 @@ class QuantizerWsmeans {
     }
 
     var clusterCount = math.min(maxColors, pointCount);
+    if (startingClusters.isNotEmpty) {
+      clusterCount = math.min(clusterCount, startingClusters.length);
+    }
 
-    final clusters =
-        startingClusters.map((e) => pointProvider.fromInt(e)).toList();
+    final clusters = startingClusters.map(pointProvider.fromInt).toList();
     final additionalClustersNeeded = clusterCount - clusters.length;
+    // Only happens when startingClusters is empty: otherwise clusterCount is
+    // at most startingClusters.length. The Java library does not support an
+    // empty startingClusters, so this part has no Java counterpart.
     if (additionalClustersNeeded > 0) {
-      final random = math.Random(0x42688);
       final indices = <int>[];
       for (var i = 0; i < additionalClustersNeeded; i++) {
         // Use existing points rather than generating random centroids.
@@ -141,7 +157,7 @@ class QuantizerWsmeans {
     );
     final clusterIndices = List<int>.generate(
       pointCount,
-      (index) => index % clusterCount,
+      (_) => random.nextInt(clusterCount),
     );
     final indexMatrix = List<List<int>>.generate(
       clusterCount,
@@ -152,7 +168,7 @@ class QuantizerWsmeans {
       clusterCount,
       (index) => List<DistanceAndIndex>.generate(
         clusterCount,
-        (index) => DistanceAndIndex(0, index),
+        (_) => DistanceAndIndex(-1, -1),
       ),
     );
 
@@ -187,7 +203,7 @@ class QuantizerWsmeans {
           distanceToIndexMatrix[i][j].distance = distance;
           distanceToIndexMatrix[i][j].index = j;
         }
-        distanceToIndexMatrix[i].sort();
+        mergeSort(distanceToIndexMatrix[i]);
         for (var j = 0; j < clusterCount; j++) {
           indexMatrix[i][j] = distanceToIndexMatrix[i][j].index;
         }
@@ -212,12 +228,16 @@ class QuantizerWsmeans {
           }
         }
         if (newClusterIndex != -1) {
-          pointsMoved++;
-          clusterIndices[i] = newClusterIndex;
+          final distanceChange =
+              (math.sqrt(minimumDistance) - math.sqrt(previousDistance)).abs();
+          if (distanceChange > _minMovementDistance) {
+            pointsMoved++;
+            clusterIndices[i] = newClusterIndex;
+          }
         }
       }
 
-      if (pointsMoved == 0 && iteration > 0) {
+      if (pointsMoved == 0 && iteration != 0) {
         debugLog('terminated after $iteration k-means iterations');
         break;
       }
@@ -292,15 +312,17 @@ class QuantizerWsmeans {
       inputPixelToClusterPixel: inputPixelToClusterPixel,
     );
   }
-  /// The same algorithm as [quantize], for [PointProviderLab] and a positive
-  /// [maxColors], with the points, clusters and distances in flat typed
-  /// arrays.
+
+  /// The same algorithm as [quantize], for [PointProviderLab], non-empty
+  /// starting clusters and a positive [maxColors], with the points, clusters
+  /// and distances in flat typed arrays.
   ///
   /// Every value is computed with the same operations in the same order as in
-  /// [quantize], and the same random numbers are drawn, so the result is the
-  /// same. The sorted distance rows hold only distances: [quantize] never
-  /// reads the cluster index that it sorts along with them, and equal
-  /// distances cannot be told apart, so any sort gives the same rows.
+  /// [quantize], and the random numbers are drawn in the same order, so the
+  /// result is the same. The sorted distance rows hold only distances:
+  /// [quantize] never reads the cluster index that it sorts along with them,
+  /// and equal distances cannot be told apart, so the sort does not need to
+  /// be stable.
   static QuantizerResult _quantizeLab(
     PixelCounts pixelCounts,
     int maxColors,
@@ -308,6 +330,7 @@ class QuantizerWsmeans {
     int maxIterations,
     bool returnInputPixelToClusterPixel,
   ) {
+    final random = JavaRandom(_randomSeed);
     final pointCount = pixelCounts.size;
     final pixels = pixelCounts.colors;
     final counts = pixelCounts.counts;
@@ -316,47 +339,26 @@ class QuantizerWsmeans {
       labFromArgbInto(pixels[i], points, i * 3);
     }
 
-    final clusterCount = math.min(maxColors, pointCount);
-    final clusters = Float64List(clusterCount * 3);
-    final startingClusterCount = math.min(
-      clusterCount,
+    final clusterCount = math.min(
+      math.min(maxColors, pointCount),
       startingClusters.length,
     );
-    for (var i = 0; i < startingClusterCount; i++) {
+    final clusters = Float64List(clusterCount * 3);
+    for (var i = 0; i < clusterCount; i++) {
       labFromArgbInto(startingClusters[i], clusters, i * 3);
-    }
-    final additionalClustersNeeded = clusterCount - startingClusters.length;
-    if (additionalClustersNeeded > 0) {
-      // The same random points as in [quantize].
-      final random = math.Random(0x42688);
-      final indices = <int>[];
-      for (var i = 0; i < additionalClustersNeeded; i++) {
-        var index = random.nextInt(pointCount);
-        while (indices.contains(index)) {
-          index = random.nextInt(pointCount);
-        }
-        indices.add(index);
-      }
-      for (var i = 0; i < additionalClustersNeeded; i++) {
-        final cluster = (startingClusterCount + i) * 3;
-        final point = indices[i] * 3;
-        clusters[cluster] = points[point];
-        clusters[cluster + 1] = points[point + 1];
-        clusters[cluster + 2] = points[point + 2];
-      }
     }
     final clusterIndices = Int32List(pointCount);
     for (var i = 0; i < pointCount; i++) {
-      clusterIndices[i] = i % clusterCount;
+      clusterIndices[i] = random.nextInt(clusterCount);
     }
 
     // Row i holds the distances from cluster i to all clusters, sorted. As in
     // [quantize], each distance is written to the position of the other
     // cluster, so the position of cluster i keeps whatever value was sorted
-    // there before (0 at first).
+    // there before (-1 at first).
     final distances = List<Float64List>.generate(
       clusterCount,
-      (_) => Float64List(clusterCount),
+      (_) => Float64List(clusterCount)..fillRange(0, clusterCount, -1.0),
     );
     final pixelCountSums = Int32List(clusterCount);
     final componentASums = Float64List(clusterCount);
@@ -388,7 +390,8 @@ class QuantizerWsmeans {
         final previousL = l - clusters[previousClusterIndex * 3];
         final previousA = a - clusters[previousClusterIndex * 3 + 1];
         final previousB = b - clusters[previousClusterIndex * 3 + 2];
-        final previousDistance = previousL * previousL +
+        final previousDistance =
+            previousL * previousL +
             previousA * previousA +
             previousB * previousB;
         var minimumDistance = previousDistance;
@@ -412,12 +415,16 @@ class QuantizerWsmeans {
           }
         }
         if (newClusterIndex != -1) {
-          pointsMoved++;
-          clusterIndices[i] = newClusterIndex;
+          final distanceChange =
+              (math.sqrt(minimumDistance) - math.sqrt(previousDistance)).abs();
+          if (distanceChange > _minMovementDistance) {
+            pointsMoved++;
+            clusterIndices[i] = newClusterIndex;
+          }
         }
       }
 
-      if (pointsMoved == 0 && iteration > 0) {
+      if (pointsMoved == 0 && iteration != 0) {
         break;
       }
 

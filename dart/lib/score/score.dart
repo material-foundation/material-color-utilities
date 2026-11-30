@@ -23,16 +23,9 @@ class _ScoredHCT implements Comparable<_ScoredHCT> {
 
   _ScoredHCT(this.hct, this.score);
 
+  // Higher scores first, with the same order as Java's Double.compare.
   @override
-  int compareTo(_ScoredHCT other) {
-    if (score > other.score) {
-      return -1;
-    } else if (score == other.score) {
-      return 0;
-    } else {
-      return 1;
-    }
-  }
+  int compareTo(_ScoredHCT other) => other.score.compareTo(score);
 }
 
 /// Given a large set of colors, remove colors that are unsuitable for a UI
@@ -108,14 +101,16 @@ class Score {
       }
 
       final proportionScore = proportion * 100.0 * _weightProportion;
-      final chromaWeight =
-          hct.chroma < _targetChroma ? _weightChromaBelow : _weightChromaAbove;
+      final chromaWeight = hct.chroma < _targetChroma
+          ? _weightChromaBelow
+          : _weightChromaAbove;
       final chromaScore = (hct.chroma - _targetChroma) * chromaWeight;
       final score = proportionScore + chromaScore;
       scoredHcts.add(_ScoredHCT(hct, score));
     }
-    // Sorted so that colors with higher scores come first.
-    scoredHcts.sort();
+    // Sorted so that colors with higher scores come first. The sort is stable,
+    // as in the Java library, so colors with equal scores keep their order.
+    mergeSort(scoredHcts);
 
     // Iterates through potential hue differences in degrees in order to select
     // the colors with the largest distribution of hues possible. Starting at

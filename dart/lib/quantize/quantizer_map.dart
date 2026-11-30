@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import '../utils/color_utils.dart';
 import 'quantizer.dart';
 
 class QuantizerMap implements Quantizer {
@@ -20,10 +19,6 @@ class QuantizerMap implements Quantizer {
   Future<QuantizerResult> quantize(Iterable<int> pixels, int maxColors) async {
     final countByColor = <int, int>{};
     for (final pixel in pixels) {
-      final alpha = ColorUtils.alphaFromArgb(pixel);
-      if (alpha < 255) {
-        continue;
-      }
       countByColor[pixel] = (countByColor[pixel] ?? 0) + 1;
     }
     return QuantizerResult(countByColor);

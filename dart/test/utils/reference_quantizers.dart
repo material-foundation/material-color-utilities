@@ -17,12 +17,16 @@
 /// Frozen copies of QuantizerWsmeans and QuantizerWu as they were before they
 /// were sped up, for quantizer_equivalence_test.dart. Do not change them: the
 /// test checks that the library still gives exactly their results.
+///
+/// The only change since they were frozen is the alignment with the Java
+/// library (b/586564161), made in the library and here in the same way.
 library;
 
-import 'dart:math' as math show Random, min;
+import 'dart:math' as math show min, sqrt;
 
 import 'package:material_color_utilities/quantize/quantizer.dart';
 import 'package:material_color_utilities/quantize/quantizer_map.dart';
+import 'package:material_color_utilities/quantize/src/java_random.dart';
 import 'package:material_color_utilities/quantize/src/point_provider.dart';
 import 'package:material_color_utilities/quantize/src/point_provider_lab.dart';
 import 'package:material_color_utilities/utils/color_utils.dart';
@@ -54,18 +58,57 @@ class _DistanceAndIndex implements Comparable<_DistanceAndIndex> {
 
   @override
   int compareTo(_DistanceAndIndex other) {
-    if (distance < other.distance) {
-      return -1;
-    } else if (distance > other.distance) {
-      return 1;
+    // Same order as Java's Double.compareTo.
+    return distance.compareTo(other.distance);
+  }
+}
+
+/// Sorts [list] in place, keeping the order of equal elements, as Java's
+/// Arrays.sort does for objects.
+void _stableSort(List<_DistanceAndIndex> list) {
+  if (list.length < 2) {
+    return;
+  }
+  final buffer = List<_DistanceAndIndex>.of(list);
+  _mergeSort(buffer, list, 0, list.length);
+}
+
+/// Sorts [target] in the range [start, end), using [source] as scratch space.
+/// [source] and [target] must have the same elements in the range on entry.
+void _mergeSort(
+  List<_DistanceAndIndex> source,
+  List<_DistanceAndIndex> target,
+  int start,
+  int end,
+) {
+  if (end - start < 2) {
+    return;
+  }
+  final middle = start + ((end - start) >> 1);
+  // Sort both halves into source, then merge them into target.
+  _mergeSort(target, source, start, middle);
+  _mergeSort(target, source, middle, end);
+  var left = start;
+  var right = middle;
+  for (var i = start; i < end; i++) {
+    if (left < middle &&
+        (right >= end || source[left].compareTo(source[right]) <= 0)) {
+      target[i] = source[left++];
     } else {
-      return 0;
+      target[i] = source[right++];
     }
   }
 }
 
 class ReferenceQuantizerWsmeans {
   static const debug = false;
+
+  /// The seed of the random number generator, the same as in the Java and
+  /// Kotlin libraries.
+  static const randomSeed = 0x42688;
+
+  /// A point moves to another cluster only if it is this much closer to it.
+  static const minMovementDistance = 3.0;
 
   static void debugLog(String log) {
     if (debug) {
@@ -78,9 +121,14 @@ class ReferenceQuantizerWsmeans {
     int maxColors, {
     List<int> startingClusters = const [],
     PointProvider pointProvider = const PointProviderLab(),
-    int maxIterations = 5,
+    int maxIterations = 10,
     bool returnInputPixelToClusterPixel = false,
   }) {
+    // Uses a seeded random number generator to ensure consistent results. It
+    // gives the same values as java.util.Random(0x42688) in the Java and
+    // Kotlin libraries.
+    final random = JavaRandom(randomSeed);
+
     final pixelToCount = <int, int>{};
     final points = <List<double>>[];
     final pixels = <int>[];
@@ -106,12 +154,16 @@ class ReferenceQuantizerWsmeans {
     }
 
     var clusterCount = math.min(maxColors, pointCount);
+    if (startingClusters.isNotEmpty) {
+      clusterCount = math.min(clusterCount, startingClusters.length);
+    }
 
-    final clusters =
-        startingClusters.map((e) => pointProvider.fromInt(e)).toList();
+    final clusters = startingClusters.map(pointProvider.fromInt).toList();
     final additionalClustersNeeded = clusterCount - clusters.length;
+    // Only happens when startingClusters is empty: otherwise clusterCount is
+    // at most startingClusters.length. The Java library does not support an
+    // empty startingClusters, so this part has no Java counterpart.
     if (additionalClustersNeeded > 0) {
-      final random = math.Random(0x42688);
       final indices = <int>[];
       for (var i = 0; i < additionalClustersNeeded; i++) {
         // Use existing points rather than generating random centroids.
@@ -146,7 +198,7 @@ class ReferenceQuantizerWsmeans {
     );
     final clusterIndices = List<int>.generate(
       pointCount,
-      (index) => index % clusterCount,
+      (_) => random.nextInt(clusterCount),
     );
     final indexMatrix = List<List<int>>.generate(
       clusterCount,
@@ -157,7 +209,7 @@ class ReferenceQuantizerWsmeans {
       clusterCount,
       (index) => List<_DistanceAndIndex>.generate(
         clusterCount,
-        (index) => _DistanceAndIndex(0, index),
+        (_) => _DistanceAndIndex(-1, -1),
       ),
     );
 
@@ -192,7 +244,7 @@ class ReferenceQuantizerWsmeans {
           distanceToIndexMatrix[i][j].distance = distance;
           distanceToIndexMatrix[i][j].index = j;
         }
-        distanceToIndexMatrix[i].sort();
+        _stableSort(distanceToIndexMatrix[i]);
         for (var j = 0; j < clusterCount; j++) {
           indexMatrix[i][j] = distanceToIndexMatrix[i][j].index;
         }
@@ -217,12 +269,16 @@ class ReferenceQuantizerWsmeans {
           }
         }
         if (newClusterIndex != -1) {
-          pointsMoved++;
-          clusterIndices[i] = newClusterIndex;
+          final distanceChange =
+              (math.sqrt(minimumDistance) - math.sqrt(previousDistance)).abs();
+          if (distanceChange > minMovementDistance) {
+            pointsMoved++;
+            clusterIndices[i] = newClusterIndex;
+          }
         }
       }
 
-      if (pointsMoved == 0 && iteration > 0) {
+      if (pointsMoved == 0 && iteration != 0) {
         debugLog('terminated after $iteration k-means iterations');
         break;
       }
@@ -298,7 +354,6 @@ class ReferenceQuantizerWsmeans {
     );
   }
 }
-
 
 class ReferenceQuantizerWu implements Quantizer {
   List<int> weights = <int>[];
@@ -420,8 +475,9 @@ class ReferenceQuantizerWu implements Quantizer {
     int generatedColorCount = maxColorCount;
     for (int i = 1; i < maxColorCount; i++) {
       if (cut(cubes[next], cubes[i])) {
-        volumeVariance[next] =
-            (cubes[next].vol > 1) ? variance(cubes[next]) : 0.0;
+        volumeVariance[next] = (cubes[next].vol > 1)
+            ? variance(cubes[next])
+            : 0.0;
         volumeVariance[i] = (cubes[i].vol > 1) ? variance(cubes[i]) : 0.0;
       } else {
         volumeVariance[next] = 0.0;
@@ -454,9 +510,10 @@ class ReferenceQuantizerWu implements Quantizer {
       final cube = cubes[i];
       int weight = volume(cube, weights);
       if (weight > 0) {
-        int r = (volume(cube, momentsR) / weight).round();
-        int g = (volume(cube, momentsG) / weight).round();
-        int b = (volume(cube, momentsB) / weight).round();
+        // Integer division, as in the Java library.
+        int r = volume(cube, momentsR) ~/ weight;
+        int g = volume(cube, momentsG) ~/ weight;
+        int b = volume(cube, momentsB) ~/ weight;
         int color = ColorUtils.argbFromRgb(r, g, b);
         colors.add(color);
       }
@@ -478,7 +535,9 @@ class ReferenceQuantizerWu implements Quantizer {
         moments[getIndex(cube.r0, cube.g0, cube.b1)] -
         moments[getIndex(cube.r0, cube.g0, cube.b0)];
 
-    final hypotenuse = dr * dr + dg * dg + db * db;
+    // Computed in double, in the same order as the Java library.
+    final double hypotenuse =
+        dr.toDouble() * dr + dg.toDouble() * dg + db.toDouble() * db;
     final volume_ = volume(cube, weights);
     return xx - hypotenuse / volume_;
   }
@@ -593,8 +652,11 @@ class ReferenceQuantizerWu implements Quantizer {
         continue;
       }
 
+      // Computed in double, in the same order as the Java library.
       double tempNumerator =
-          ((halfR * halfR) + (halfG * halfG) + (halfB * halfB)).toDouble();
+          halfR.toDouble() * halfR +
+          halfG.toDouble() * halfG +
+          halfB.toDouble() * halfB;
       double tempDenominator = halfW.toDouble();
       double temp = tempNumerator / tempDenominator;
 
@@ -606,7 +668,9 @@ class ReferenceQuantizerWu implements Quantizer {
         continue;
       }
       tempNumerator =
-          ((halfR * halfR) + (halfG * halfG) + (halfB * halfB)).toDouble();
+          halfR.toDouble() * halfR +
+          halfG.toDouble() * halfG +
+          halfB.toDouble() * halfB;
       tempDenominator = halfW.toDouble();
       temp += tempNumerator / tempDenominator;
 

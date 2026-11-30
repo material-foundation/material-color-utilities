@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- Make `QuantizerCelebi` and `Score` give the same results as the Java library
+  for the same pixels:
+  - `QuantizerWsmeans` assigns initial clusters with a random number generator
+    that gives the same values as `java.util.Random`, runs 10 iterations by
+    default, moves a point only if it gets more than 3.0 closer, sorts
+    cluster distances with a stable sort, and uses no more clusters than
+    `startingClusters` when it is not empty.
+  - `QuantizerWu` uses integer division for the result colors.
+  - `QuantizerMap` no longer skips pixels that are not opaque.
+  - `Score` sorts with a stable sort.
+
 ## 0.13.1 - 2026-08-10
 
 ### Changed

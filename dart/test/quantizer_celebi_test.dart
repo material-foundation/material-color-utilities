@@ -85,4 +85,21 @@ void main() {
     expect(colors[0], green);
     expect(colors[1], red);
   });
+
+  test('black and white checkerboard keeps both colors', () async {
+    // Regression test for b/586564515.
+    const black = 0xff000000;
+    const white = 0xffffffff;
+    final pixels = [
+      for (var i = 0; i < 256; i++) (i % 16 + i ~/ 16) % 2 == 0 ? black : white,
+    ];
+    final result = await QuantizerCelebi().quantize(pixels, 128);
+    expect(result.colorToCount, equals({black: 128, white: 128}));
+  });
+
+  test('keeps pixels that are not opaque', () async {
+    // As in the Java library, the alpha channel is not used.
+    final result = await QuantizerCelebi().quantize([0x00ff0000], 128);
+    expect(result.colorToCount, equals({red: 1}));
+  });
 }

@@ -60,9 +60,8 @@ class QuantizerWu implements Quantizer {
         b;
   }
 
-  /// Builds the same histogram as [constructHistogram] does from the counts
-  /// that `QuantizerMap` gives for [pixels], straight from the pixels: it
-  /// skips pixels that are not opaque, as `QuantizerMap` does.
+  /// Builds the same histogram as [constructHistogram] does from the counts of
+  /// [pixels], straight from the pixels.
   ///
   /// The sums are the same: they add only whole numbers, which stay exact in
   /// any order, also in [moments], while they are below 2^53. Int32List is
@@ -81,9 +80,6 @@ class QuantizerWu implements Quantizer {
     const bitsToRemove = 8 - indexBits;
     for (var i = 0; i < pixels.length; i++) {
       final pixel = pixels[i];
-      if (ColorUtils.alphaFromArgb(pixel) < 255) {
-        continue;
-      }
       final red = ColorUtils.redFromArgb(pixel);
       final green = ColorUtils.greenFromArgb(pixel);
       final blue = ColorUtils.blueFromArgb(pixel);
@@ -189,8 +185,9 @@ class QuantizerWu implements Quantizer {
     int generatedColorCount = maxColorCount;
     for (int i = 1; i < maxColorCount; i++) {
       if (cut(cubes[next], cubes[i])) {
-        volumeVariance[next] =
-            (cubes[next].vol > 1) ? variance(cubes[next]) : 0.0;
+        volumeVariance[next] = (cubes[next].vol > 1)
+            ? variance(cubes[next])
+            : 0.0;
         volumeVariance[i] = (cubes[i].vol > 1) ? variance(cubes[i]) : 0.0;
       } else {
         volumeVariance[next] = 0.0;
@@ -223,9 +220,10 @@ class QuantizerWu implements Quantizer {
       final cube = cubes[i];
       int weight = volume(cube, weights);
       if (weight > 0) {
-        int r = (volume(cube, momentsR) / weight).round();
-        int g = (volume(cube, momentsG) / weight).round();
-        int b = (volume(cube, momentsB) / weight).round();
+        // Integer division, as in the Java library.
+        int r = volume(cube, momentsR) ~/ weight;
+        int g = volume(cube, momentsG) ~/ weight;
+        int b = volume(cube, momentsB) ~/ weight;
         int color = ColorUtils.argbFromRgb(r, g, b);
         colors.add(color);
       }
@@ -247,7 +245,9 @@ class QuantizerWu implements Quantizer {
         moments[getIndex(cube.r0, cube.g0, cube.b1)] -
         moments[getIndex(cube.r0, cube.g0, cube.b0)];
 
-    final hypotenuse = dr * dr + dg * dg + db * db;
+    // Computed in double, in the same order as the Java library.
+    final hypotenuse =
+        dr.toDouble() * dr + dg.toDouble() * dg + db.toDouble() * db;
     final volume_ = volume(cube, weights);
     return xx - hypotenuse / volume_;
   }
@@ -362,8 +362,11 @@ class QuantizerWu implements Quantizer {
         continue;
       }
 
+      // Computed in double, in the same order as the Java library.
       double tempNumerator =
-          ((halfR * halfR) + (halfG * halfG) + (halfB * halfB)).toDouble();
+          halfR.toDouble() * halfR +
+          halfG.toDouble() * halfG +
+          halfB.toDouble() * halfB;
       double tempDenominator = halfW.toDouble();
       double temp = tempNumerator / tempDenominator;
 
@@ -375,7 +378,9 @@ class QuantizerWu implements Quantizer {
         continue;
       }
       tempNumerator =
-          ((halfR * halfR) + (halfG * halfG) + (halfB * halfB)).toDouble();
+          halfR.toDouble() * halfR +
+          halfG.toDouble() * halfG +
+          halfB.toDouble() * halfB;
       tempDenominator = halfW.toDouble();
       temp += tempNumerator / tempDenominator;
 
