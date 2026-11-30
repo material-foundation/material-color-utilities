@@ -23,10 +23,12 @@ public class QuantizerCelebi: Quantizer {
   {
     let wu = QuantizerWu()
     let wuResult = wu.quantize(pixels, maxColors)
+    // The distinct Wu colors, in the order that Wu created them, as in the Java library.
+    let wuClusters = wuResult.orderedColorToCount.map { $0.color }
     let wsmeansResult = QuantizerWsmeans.quantize(
       pixels,
       maxColors,
-      startingClusters: Array(wuResult.colorToCount.keys).sorted(by: { $0 > $1 }),
+      startingClusters: wuClusters,
       pointProvider: PointProviderLab(),
       returnInputPixelToClusterPixel: returnInputPixelToClusterPixel
     )

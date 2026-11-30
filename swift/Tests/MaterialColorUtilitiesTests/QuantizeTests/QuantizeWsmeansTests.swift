@@ -63,4 +63,21 @@ final class QuantizeWsmeansTests: XCTestCase {
     XCTAssertEqual(colors.count, 1)
     XCTAssertEqual(colors[0], blue)
   }
+
+  func testResultIsInStartingClusterOrder() {
+    let result = QuantizerWsmeans.quantize(
+      [red, green, blue, green], maxColors, startingClusters: [blue, red, green])
+
+    XCTAssertEqual(result.orderedColorToCount.map { $0.color }, [blue, red, green])
+    XCTAssertEqual(result.orderedColorToCount.map { $0.count }, [1, 1, 2])
+  }
+
+  func testClusterCountIsLimitedByStartingClusters() {
+    // As in the Java library, no clusters are added to the starting clusters.
+    let result = QuantizerWsmeans.quantize(
+      [red, red, green, blue], maxColors, startingClusters: [red, blue])
+
+    XCTAssertEqual(result.orderedColorToCount.count, 2)
+    XCTAssertEqual(result.orderedColorToCount.map { $0.count }.reduce(0, +), 4)
+  }
 }

@@ -55,9 +55,43 @@ public enum Score {
   ///   a theme, a default fallback color will be provided, Google Blue. The
   ///   default number of colors returned is 4, simply because thats the # of
   ///   colors display in Android 12's wallpaper picker.
+  ///
+  /// A `Dictionary` has no order, so the colors are ranked in the order of their unsigned ARGB
+  /// values, which makes the result deterministic. To rank colors in a given order (for example
+  /// `QuantizerResult.orderedColorToCount`, to get the same result as the Java library), use
+  /// `score(orderedColorsToPopulation:desired:fallbackColorARGB:filter:)`.
   public static func score(
     _ colorsToPopulation: [Int: Int], desired: Int = 4, fallbackColorARGB: Int = 0xff42_85F4,
     filter: Bool = true
+  )
+    -> [Int]
+  {
+    let orderedColorsToPopulation = colorsToPopulation.map { (color: $0.key, count: $0.value) }
+      .sorted { UInt32(truncatingIfNeeded: $0.color) < UInt32(truncatingIfNeeded: $1.color) }
+    return score(
+      orderedColorsToPopulation: orderedColorsToPopulation, desired: desired,
+      fallbackColorARGB: fallbackColorARGB, filter: filter)
+  }
+
+  /// Ranks colors based on suitability for being used for a UI theme, as
+  /// `score(_:desired:fallbackColorARGB:filter:)`, but with the colors in a given order.
+  ///
+  /// The order decides the result only when colors have equal scores. With the same order, the
+  /// result is the same as in the Java library, where the order is that of the input map.
+  ///
+  /// - Parameters:
+  ///   `orderedColorsToPopulation`: colors and how often each color appears, usually from a
+  ///     source image, for example `QuantizerResult.orderedColorToCount`. Each color should occur
+  ///     only once.
+  ///   `desired`: Max count of colors to be returned in the list.
+  ///   `fallbackColorARGB`: Color to be returned if no other options available.
+  ///   `filter`: Whether to filter out undesireable combinations.
+  ///
+  /// - Returns: A list of color `Int` that can be used when generating a theme, as
+  ///   `score(_:desired:fallbackColorARGB:filter:)`.
+  public static func score(
+    orderedColorsToPopulation: [(color: Int, count: Int)], desired: Int = 4,
+    fallbackColorARGB: Int = 0xff42_85F4, filter: Bool = true
   )
     -> [Int]
   {
@@ -66,8 +100,7 @@ public enum Score {
     var colorsHCT: [Hct] = []
     var huePopulation = [Int](repeating: 0, count: 360)
     var populationSum: Double = 0.0
-    for argb in colorsToPopulation.keys {
-      let population = colorsToPopulation[argb]!
+    for (argb, population) in orderedColorsToPopulation {
       let hct = Hct.fromInt(argb)
       colorsHCT.append(hct)
       let hue = Int(floor(hct.hue))
@@ -101,10 +134,9 @@ public enum Score {
       let score = proportionScore + chromaScore
       scoredHCTs.append(ScoredHCT(hct: hct, score: score))
     }
-    // Sorted so that colors with higher scores come first.
-    scoredHCTs.sort {
-      $0.score > $1.score
-    }
+    // Sorted so that colors with higher scores come first. The sort is stable, as in the Java
+    // library, so colors with equal scores keep their input order.
+    scoredHCTs.sort { $0.score > $1.score }
 
     // Iterates through potential hue differences in degrees in order to select
     // the colors with the largest distribution of hues possible. Starting at

@@ -18,28 +18,11 @@ import XCTest
 @testable import MaterialColorUtilities
 
 /// Checks that the quantizers return exactly what the frozen copy of the previous implementation in
-/// `ReferenceQuantizers.swift` returns: the same colors, with the same counts.
+/// `ReferenceQuantizers.swift` returns: the same colors, with the same counts, in the same order.
 ///
-/// The results are `Dictionary`s, which have no fixed order, so they are compared as maps.
-///
-/// Inputs for which both implementations stop with a runtime error (a negative `maxColors`, or a
-/// `maxColors` of 0 for a non-empty image) cannot be tested with XCTest. Neither can inputs for
-/// which both never return: see `randomClustersCanBePicked`.
+/// Inputs for which both implementations stop with a precondition failure (a negative `maxColors`,
+/// or a `maxColors` of 0 for a non-empty image) cannot be tested with XCTest.
 final class QuantizerEquivalenceTests: XCTestCase {
-  /// Whether `QuantizerWsmeans` can pick the random clusters that it needs. If it cannot, both
-  /// implementations loop forever.
-  ///
-  /// The clusters that are added to the starting clusters are distinct colors at random indices.
-  /// The random number generator only returns numbers below 2^63, so `Int.random(in: 0..<n)` only
-  /// returns indices below (n + 1) / 2.
-  private static func randomClustersCanBePicked(
-    startingClusterCount: Int, maxColors: Int, pixels: [Int]
-  ) -> Bool {
-    let distinctColorCount = Set(pixels).count
-    let additionalClusterCount = min(maxColors, distinctColorCount) - startingClusterCount
-    return additionalClusterCount <= (distinctColorCount + 1) / 2
-  }
-
   /// A small seeded random number generator (SplitMix64), so that the test is reproducible.
   private struct SeededRandom {
     var state: UInt64
@@ -135,6 +118,12 @@ final class QuantizerEquivalenceTests: XCTestCase {
     _ actual: QuantizerResult, _ expected: QuantizerResult, _ message: String,
     file: StaticString = #filePath, line: UInt = #line
   ) {
+    XCTAssertEqual(
+      actual.orderedColorToCount.map { $0.color }, expected.orderedColorToCount.map { $0.color },
+      message, file: file, line: line)
+    XCTAssertEqual(
+      actual.orderedColorToCount.map { $0.count }, expected.orderedColorToCount.map { $0.count },
+      message, file: file, line: line)
     XCTAssertEqual(actual.colorToCount, expected.colorToCount, message, file: file, line: line)
     XCTAssertEqual(
       actual.inputPixelToClusterPixel, expected.inputPixelToClusterPixel, message, file: file,
@@ -145,13 +134,6 @@ final class QuantizerEquivalenceTests: XCTestCase {
     for image in Self.images {
       let maxColorsList = image.pixels.count > 5000 ? [128] : [1, 2, 7, 16, 128, 256]
       for maxColors in maxColorsList {
-        let wuColorCount = ReferenceQuantizerWu().quantize(image.pixels, maxColors).colorToCount
-          .count
-        if !Self.randomClustersCanBePicked(
-          startingClusterCount: wuColorCount, maxColors: maxColors, pixels: image.pixels)
-        {
-          continue
-        }
         assertSame(
           QuantizerCelebi().quantize(image.pixels, maxColors),
           ReferenceQuantizerCelebi().quantize(image.pixels, maxColors),
@@ -161,7 +143,7 @@ final class QuantizerEquivalenceTests: XCTestCase {
   }
 
   func testQuantizerCelebiMatchesReferenceForEmptyImage() {
-    // A `maxColors` of 0 stops with an index out of range in `QuantizerWu`, in both.
+    // A `maxColors` of 0 stops with a precondition failure in `QuantizerWu`, in both.
     for maxColors in [1, 128] {
       assertSame(
         QuantizerCelebi().quantize([], maxColors, returnInputPixelToClusterPixel: true),
@@ -192,8 +174,9 @@ final class QuantizerEquivalenceTests: XCTestCase {
   func testQuantizerWsmeansMatchesReferenceWithAnyStartingClusters() {
     var random = SeededRandom(state: 7)
     for image in Self.images where image.pixels.count <= 5000 {
-      let wuClusters = ReferenceQuantizerWu().quantize(image.pixels, 128).colorToCount.keys
-        .sorted(by: >)
+      let wuClusters = ReferenceQuantizerWu().quantize(image.pixels, 128).orderedColorToCount.map {
+        $0.color
+      }
       let randomClusters = (0..<20).map { _ in 0xff00_0000 | random.nextInt(0x100_0000) }
       let startingClustersList: [(name: String, clusters: [Int])] = [
         ("Wu clusters", wuClusters),
@@ -205,17 +188,11 @@ final class QuantizerEquivalenceTests: XCTestCase {
       ]
       for (name, startingClusters) in startingClustersList {
         for maxColors in [3, 128] {
-          // More and fewer iterations than the default of 5, for one image.
-          let maxIterationsList = image.name == "photo 24x20" ? [1, 5, 100] : [5]
+          // More and fewer iterations than the default of 10, for one image.
+          let maxIterationsList = image.name == "photo 24x20" ? [1, 10, 100] : [10]
           for maxIterations in maxIterationsList {
             let message =
               "\(image.name), \(name), maxColors \(maxColors), \(maxIterations) iterations"
-            if !Self.randomClustersCanBePicked(
-              startingClusterCount: startingClusters.count, maxColors: maxColors,
-              pixels: image.pixels)
-            {
-              continue
-            }
             if image.pixels.isEmpty {
               // Both return an empty result without using the clusters.
               assertSame(
@@ -242,8 +219,9 @@ final class QuantizerEquivalenceTests: XCTestCase {
   func testQuantizerWsmeansMatchesReferenceWithOtherPointProvider() throws {
     // A point provider that is not `PointProviderLab` takes the general code path.
     let pixels = try XCTUnwrap(Self.images.first { $0.name == "photo 24x20" }).pixels
-    let startingClusters = ReferenceQuantizerWu().quantize(pixels, 16).colorToCount.keys
-      .sorted(by: >)
+    let startingClusters = ReferenceQuantizerWu().quantize(pixels, 16).orderedColorToCount.map {
+      $0.color
+    }
     assertSame(
       QuantizerWsmeans.quantize(
         pixels, 16, startingClusters: startingClusters, pointProvider: ReferencePointProviderLab()),

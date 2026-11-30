@@ -17,6 +17,46 @@ import XCTest
 @testable import MaterialColorUtilities
 
 final class ScoreTests: XCTestCase {
+  func testOrderedInputGivesSameResultAsDictionary() {
+    let ordered: [(color: Int, count: Int)] = [
+      (color: 0xffbe_66f8, count: 41),
+      (color: 0xff4b_bda9, count: 88),
+      (color: 0xff80_f6f9, count: 44),
+      (color: 0xffab_8017, count: 43),
+      (color: 0xffe8_9307, count: 65),
+    ]
+    let dictionary = Dictionary(uniqueKeysWithValues: ordered.map { ($0.color, $0.count) })
+
+    let ranked = Score.score(
+      orderedColorsToPopulation: ordered, desired: 3, fallbackColorARGB: 0xff91_6691,
+      filter: false)
+
+    XCTAssertEqual(ranked, [0xffab_8017, 0xff4b_bda9, 0xffbe_66f8])
+    XCTAssertEqual(
+      ranked,
+      Score.score(dictionary, desired: 3, fallbackColorARGB: 0xff91_6691, filter: false))
+  }
+
+  func testOrderedInputBreaksScoreTiesByInputOrder() {
+    // Colors that differ only in alpha have the same HCT, so their scores are exactly equal.
+    let opaque = 0xff4b_bda9
+    let translucent = 0x804b_bda9
+
+    XCTAssertEqual(
+      Score.score(
+        orderedColorsToPopulation: [(color: opaque, count: 1), (color: translucent, count: 1)],
+        desired: 1, filter: false),
+      [opaque])
+    XCTAssertEqual(
+      Score.score(
+        orderedColorsToPopulation: [(color: translucent, count: 1), (color: opaque, count: 1)],
+        desired: 1, filter: false),
+      [translucent])
+    // The dictionary version breaks the tie by unsigned ARGB value.
+    XCTAssertEqual(
+      Score.score([opaque: 1, translucent: 1], desired: 1, filter: false), [translucent])
+  }
+
   func testPrioritizesChroma() {
     let colorsToPopulation: [Int: Int] = [
       0xff00_0000: 1,
@@ -43,7 +83,7 @@ final class ScoreTests: XCTestCase {
     XCTAssertEqual(ranked[2], 0xff00_00ff)
   }
 
-  func testGeneratesGoogleBlueWhenNoColorsAvaliable() {
+  func testGeneratesGoogleBlueWhenNoColorsAvailable() {
     let colorsToPopulation: [Int: Int] = [
       0xff00_0000: 1
     ]

@@ -16,26 +16,34 @@
 //
 // Only the type names are changed (`Reference` prefix) and the access levels are internal. Do not
 // change or optimize this code: it is the reference that the library is compared against.
+//
+// The only change since it was frozen is the alignment with the Java reference (b/586564395):
+// ordered results (`QuantizerResult.orderedColorToCount`), `JavaRandom`, and the Java k-means
+// steps in `ReferenceQuantizerWsmeans`.
 
 import Foundation
 
 @testable import MaterialColorUtilities
 
 final class ReferenceQuantizerMap {
+  init() {}
+
   func quantize(
     _ pixels: [Int], _ maxColors: Int, returnInputPixelToClusterPixel: Bool = false
   )
     -> QuantizerResult
   {
-    var countByColor: [Int: Int] = [:]
+    var positions: [Int: Int] = [:]
+    var ordered: [(color: Int, count: Int)] = []
     for pixel in pixels {
-      let alpha = ColorUtils.alphaFromArgb(pixel)
-      if alpha < 255 {
-        continue
+      if let position = positions[pixel] {
+        ordered[position].count += 1
+      } else {
+        positions[pixel] = ordered.count
+        ordered.append((color: pixel, count: 1))
       }
-      countByColor[pixel] = (countByColor[pixel] ?? 0) + 1
     }
-    return QuantizerResult(countByColor)
+    return QuantizerResult(orderedColorToCount: ordered)
   }
 }
 
@@ -63,18 +71,16 @@ final class ReferenceQuantizerWu {
   {
     let result = ReferenceQuantizerMap().quantize(pixels, maxColors)
 
-    var colorToPopulation = result.colorToCount.map({ (color: $0.key, population: $0.value) })
-      .sorted(by: { $0.population > $1.population })
+    let colorToPopulation = result.orderedColorToCount.map {
+      (color: $0.color, population: $0.count)
+    }
 
     constructHistogram(colorToPopulation)
     computeMoments()
     let createBoxesResult = createBoxes(maxColors)
     let results = createResult(createBoxesResult.resultCount)
-    var colorToCount: [Int: Int] = [:]
-    for e in results {
-      colorToCount[e] = 0
-    }
-    return QuantizerResult(colorToCount)
+    // Duplicate colors are dropped and keep their first position, as in the Java LinkedHashMap.
+    return QuantizerResult(orderedColorToCount: results.map { (color: $0, count: 0) })
   }
 
   static func getIndex(_ r: Int, _ g: Int, _ b: Int) -> Int {
@@ -209,9 +215,10 @@ final class ReferenceQuantizerWu {
       let cube = cubes[i]
       let weight = ReferenceQuantizerWu.volume(cube, weights)
       if weight > 0 {
-        let r = Int(round(Double(ReferenceQuantizerWu.volume(cube, momentsR)) / Double(weight)))
-        let g = Int(round(Double(ReferenceQuantizerWu.volume(cube, momentsG)) / Double(weight)))
-        let b = Int(round(Double(ReferenceQuantizerWu.volume(cube, momentsB)) / Double(weight)))
+        // Integer division truncates, as in the Java library.
+        let r = ReferenceQuantizerWu.volume(cube, momentsR) / weight
+        let g = ReferenceQuantizerWu.volume(cube, momentsG) / weight
+        let b = ReferenceQuantizerWu.volume(cube, momentsB) / weight
         let color = ColorUtils.argbFromRgb(r, g, b)
         colors.append(color)
       }
@@ -233,9 +240,9 @@ final class ReferenceQuantizerWu {
       + moments[ReferenceQuantizerWu.getIndex(cube.r0, cube.g0, cube.b1)]
       - moments[ReferenceQuantizerWu.getIndex(cube.r0, cube.g0, cube.b0)]
 
-    let hypotenuse = (dr * dr + dg * dg + db * db)
+    let hypotenuse = Double(dr) * Double(dr) + Double(dg) * Double(dg) + Double(db) * Double(db)
     let volume_ = ReferenceQuantizerWu.volume(cube, weights)
-    return xx - Double(hypotenuse / volume_)
+    return xx - hypotenuse / Double(volume_)
   }
 
   func cut(_ one: ReferenceBox, _ two: ReferenceBox) -> Bool {
@@ -318,7 +325,10 @@ final class ReferenceQuantizerWu {
         continue
       }
 
-      var tempNumerator = Double((halfR * halfR) + (halfG * halfG) + (halfB * halfB))
+      // The products are computed in Double, in the same order as in the Java library.
+      var tempNumerator =
+        Double(halfR) * Double(halfR) + Double(halfG) * Double(halfG)
+        + Double(halfB) * Double(halfB)
       var tempDenominator = Double(halfW)
       var temp = tempNumerator / tempDenominator
 
@@ -331,7 +341,9 @@ final class ReferenceQuantizerWu {
         continue
       }
 
-      tempNumerator = Double((halfR * halfR) + (halfG * halfG) + (halfB * halfB))
+      tempNumerator =
+        Double(halfR) * Double(halfR) + Double(halfG) * Double(halfG)
+        + Double(halfB) * Double(halfB)
       tempDenominator = Double(halfW)
       temp += (tempNumerator / tempDenominator)
 
@@ -469,25 +481,7 @@ final class ReferencePointProviderLab: PointProvider {
   }
 }
 
-final class ReferenceDistanceAndIndex: Comparable {
-  func compareTo(_ other: ReferenceDistanceAndIndex) -> Int {
-    if distance < other.distance {
-      return -1
-    } else if distance > other.distance {
-      return 1
-    } else {
-      return 0
-    }
-  }
-
-  static func < (lhs: ReferenceDistanceAndIndex, rhs: ReferenceDistanceAndIndex) -> Bool {
-    return lhs.distance < rhs.distance
-  }
-
-  static func == (lhs: ReferenceDistanceAndIndex, rhs: ReferenceDistanceAndIndex) -> Bool {
-    return lhs.distance != rhs.distance
-  }
-
+final class ReferenceDistanceAndIndex {
   var distance: Double
   var index: Int
 
@@ -497,120 +491,107 @@ final class ReferenceDistanceAndIndex: Comparable {
   }
 }
 
+/// An image quantizer that improves on the speed of a standard K-Means algorithm by implementing
+/// several optimizations, including deduping identical pixels and a triangle inequality rule that
+/// reduces the number of comparisons needed to identify which cluster a point should be moved to.
+///
+/// Wsmeans stands for Weighted Square Means.
+///
+/// This algorithm was designed by M. Emre Celebi, and was found in their 2011 paper, Improving
+/// the Performance of K-Means for Color Quantization. https://arxiv.org/abs/1101.0395
+///
+/// For the same input, the result (colors, counts, and their order) is the same as in the Java
+/// library.
 final class ReferenceQuantizerWsmeans {
-  static var debug: Bool = false
+  static let minMovementDistance: Double = 3.0
 
-  static func debugLog(_ log: String) {
-    if debug {
-      print(log)
-    }
-  }
-
+  /// Reduces the number of colors needed to represent the input, minimizing the difference between
+  /// the original image and the recolored image.
+  ///
+  /// - Parameters:
+  ///   - inputPixels: Colors in ARGB format.
+  ///   - maxColors: The number of colors to divide the image into. A lower number of colors may be
+  ///     returned.
+  ///   - startingClusters: The initial state of the quantizer, for example the result of Wu
+  ///     quantization. If it is not empty, at most `startingClusters.count` colors are returned.
+  ///     If it is empty, the initial clusters are distinct input colors that are selected with a
+  ///     seeded random number generator, so the result is reproducible. (The Java library
+  ///     requires starting clusters.)
+  ///   - pointProvider: Converts colors to and from the space where the distance is measured.
+  ///   - maxIterations: The maximum number of k-means iterations. The Java library uses 10.
+  ///   - returnInputPixelToClusterPixel: Whether to also return the cluster color for each input
+  ///     color.
+  /// - Returns: The colors and the count of input pixels that belong to each color, in the order of
+  ///   the clusters.
   static func quantize(
     _ inputPixels: [Int],
     _ maxColors: Int,
     startingClusters: [Int] = [],
     pointProvider: PointProvider = ReferencePointProviderLab(),
-    maxIterations: Int = 5,
+    maxIterations: Int = 10,
     returnInputPixelToClusterPixel: Bool = false
   ) -> QuantizerResult {
+    // Uses a seeded random number generator to ensure consistent results.
+    var random = JavaRandom(0x42688)
+
     var pixelToCount: [Int: Int] = [:]
     var points: [[Double]] = []
     var pixels: [Int] = []
     var pointCount = 0
     for inputPixel in inputPixels {
-      var pixelCount = pixelToCount[inputPixel]
-      if pixelCount == nil {
-        pixelCount = 1
-        pixelToCount[inputPixel] = pixelCount
+      if let pixelCount = pixelToCount[inputPixel] {
+        pixelToCount[inputPixel] = pixelCount + 1
       } else {
-        pixelCount = pixelCount! + 1
-        pixelToCount[inputPixel] = pixelCount
-      }
-      if pixelCount == 1 {
-        pointCount = pointCount + 1
         points.append(pointProvider.fromInt(inputPixel))
         pixels.append(inputPixel)
+        pointCount += 1
+        pixelToCount[inputPixel] = 1
       }
     }
 
     var counts = [Int](repeating: 0, count: pointCount)
     for i in 0..<pointCount {
-      let pixel = pixels[i]
-      let count = pixelToCount[pixel]
-      counts[i] = count!
+      counts[i] = pixelToCount[pixels[i]]!
     }
 
-    let clusterCount = min(maxColors, pointCount)
+    var clusterCount = min(maxColors, pointCount)
+    if !startingClusters.isEmpty {
+      clusterCount = min(clusterCount, startingClusters.count)
+    }
 
-    var clusters = startingClusters.map { pointProvider.fromInt($0) }
+    var clusters = startingClusters.prefix(clusterCount).map { pointProvider.fromInt($0) }
     let additionalClustersNeeded = clusterCount - clusters.count
     if additionalClustersNeeded > 0 {
-      var seedGenerator = ReferenceRandomNumberWithSeed(0x42688)
+      // Only when there are no starting clusters. Uses distinct input colors as the initial
+      // clusters. Random centroids tend to be far from all pixels and stay empty. A separate
+      // generator keeps the initial cluster indices below the same as in the Java library.
+      var clusterRandom = JavaRandom(0x42688)
       var indices: [Int] = []
+      var used = Set<Int>()
       for _ in 0..<additionalClustersNeeded {
-        // Use existing points rather than generating random centroids.
-        //
-        // KMeans is extremely sensitive to initial clusters. This quantizer
-        // is meant to be used with a Wu quantizer that provides initial
-        // centroids, but Wu is very slow on unscaled images and when extracting
-        // more than 256 colors.
-        //
-        // Here, we can safely assume that more than 256 colors were requested
-        // for extraction. Generating random centroids tends to lead to many
-        // "empty" centroids, as the random centroids are nowhere near any pixels
-        // in the image, and the centroids from Wu are very refined and close
-        // to pixels in the image.
-        //
-        // Rather than generate random centroids, we'll pick centroids that
-        // are actual pixels in the image, and avoid duplicating centroids.
-        var index = Int.random(in: 0..<points.count, using: &seedGenerator)
-        while indices.contains(index) {
-          index = Int.random(in: 0..<points.count, using: &seedGenerator)
+        var index = clusterRandom.nextInt(points.count)
+        while used.contains(index) {
+          index = clusterRandom.nextInt(points.count)
         }
+        used.insert(index)
         indices.append(index)
       }
-
       for index in indices {
         clusters.append(points[index])
       }
     }
-    ReferenceQuantizerWsmeans.debugLog(
-      "have \(clusters.count) starting clusters, \(points.count) points")
-    var clusterIndices = referenceFillArray(pointCount) { index in
-      index % clusterCount
+
+    var clusterIndices = [Int](repeating: 0, count: pointCount)
+    for i in 0..<pointCount {
+      clusterIndices[i] = random.nextInt(clusterCount)
     }
-    var indexMatrix = [[Int]](
-      repeating: [Int](repeating: 0, count: clusterCount), count: clusterCount)
-    var distanceToIndexMatrix: [[ReferenceDistanceAndIndex]] = referenceFillArray(clusterCount) {
-      _ in
-      referenceFillArray(clusterCount) { index in
-        ReferenceDistanceAndIndex(0, index)
-      }
+
+    var distanceToIndexMatrix: [[ReferenceDistanceAndIndex]] = (0..<clusterCount).map { _ in
+      (0..<clusterCount).map { _ in ReferenceDistanceAndIndex(-1, -1) }
     }
+
     var pixelCountSums = [Int](repeating: 0, count: clusterCount)
     for iteration in 0..<maxIterations {
-      if ReferenceQuantizerWsmeans.debug {
-        for i in 0..<clusterCount {
-          pixelCountSums[i] = 0
-        }
-        for i in 0..<pointCount {
-          let clusterIndex = clusterIndices[i]
-          let count = counts[i]
-          pixelCountSums[clusterIndex] = pixelCountSums[clusterIndex] + count
-        }
-        var emptyClusters = 0
-        for cluster in 0..<clusterCount {
-          if pixelCountSums[cluster] == 0 {
-            emptyClusters = emptyClusters + 1
-          }
-        }
-        ReferenceQuantizerWsmeans.debugLog(
-          "starting iteration \(iteration + 1); \(emptyClusters) clusters are empty of \(clusterCount)"
-        )
-      }
-
-      var pointsMoved = 0
       for i in 0..<clusterCount {
         for j in (i + 1)..<clusterCount {
           let distance = pointProvider.distance(clusters[i], clusters[j])
@@ -619,17 +600,17 @@ final class ReferenceQuantizerWsmeans {
           distanceToIndexMatrix[i][j].distance = distance
           distanceToIndexMatrix[i][j].index = j
         }
-        distanceToIndexMatrix[i].sort()
-        for j in 0..<clusterCount {
-          indexMatrix[i][j] = distanceToIndexMatrix[i][j].index
-        }
+        // A stable sort by distance, as Arrays.sort in Java.
+        distanceToIndexMatrix[i].sort { $0.distance < $1.distance }
       }
 
+      var pointsMoved = 0
       for i in 0..<pointCount {
         let point = points[i]
         let previousClusterIndex = clusterIndices[i]
         let previousCluster = clusters[previousClusterIndex]
         let previousDistance = pointProvider.distance(point, previousCluster)
+
         var minimumDistance = previousDistance
         var newClusterIndex = -1
         for j in 0..<clusterCount {
@@ -643,33 +624,32 @@ final class ReferenceQuantizerWsmeans {
           }
         }
         if newClusterIndex != -1 {
-          pointsMoved = pointsMoved + 1
-          clusterIndices[i] = newClusterIndex
+          let distanceChange = abs(minimumDistance.squareRoot() - previousDistance.squareRoot())
+          if distanceChange > minMovementDistance {
+            pointsMoved += 1
+            clusterIndices[i] = newClusterIndex
+          }
         }
       }
 
-      if pointsMoved == 0 && iteration > 0 {
-        ReferenceQuantizerWsmeans.debugLog("terminated after \(iteration) k-means iterations")
+      if pointsMoved == 0 && iteration != 0 {
         break
       }
 
-      ReferenceQuantizerWsmeans.debugLog("iteration \(iteration + 1) moved \(pointsMoved)")
       var componentASums = [Double](repeating: 0, count: clusterCount)
       var componentBSums = [Double](repeating: 0, count: clusterCount)
       var componentCSums = [Double](repeating: 0, count: clusterCount)
-
       for i in 0..<clusterCount {
         pixelCountSums[i] = 0
       }
-
       for i in 0..<pointCount {
         let clusterIndex = clusterIndices[i]
         let point = points[i]
         let count = counts[i]
-        pixelCountSums[clusterIndex] = pixelCountSums[clusterIndex] + count
-        componentASums[clusterIndex] = componentASums[clusterIndex] + (point[0] * Double(count))
-        componentBSums[clusterIndex] = componentBSums[clusterIndex] + (point[1] * Double(count))
-        componentCSums[clusterIndex] = componentCSums[clusterIndex] + (point[2] * Double(count))
+        pixelCountSums[clusterIndex] += count
+        componentASums[clusterIndex] += (point[0] * Double(count))
+        componentBSums[clusterIndex] += (point[1] * Double(count))
+        componentCSums[clusterIndex] += (point[2] * Double(count))
       }
 
       for i in 0..<clusterCount {
@@ -685,8 +665,8 @@ final class ReferenceQuantizerWsmeans {
       }
     }
 
-    var clusterArgbs: [Int] = []
-    var clusterPopulations: [Int] = []
+    var argbToPopulation: [(color: Int, count: Int)] = []
+    var createdColors = Set<Int>()
     for i in 0..<clusterCount {
       let count = pixelCountSums[i]
       if count == 0 {
@@ -694,21 +674,16 @@ final class ReferenceQuantizerWsmeans {
       }
 
       let possibleNewCluster = pointProvider.toInt(clusters[i])
-      if clusterArgbs.contains(possibleNewCluster) {
+      if createdColors.contains(possibleNewCluster) {
         continue
       }
 
-      clusterArgbs.append(possibleNewCluster)
-      clusterPopulations.append(count)
+      createdColors.insert(possibleNewCluster)
+      argbToPopulation.append((color: possibleNewCluster, count: count))
     }
-
-    ReferenceQuantizerWsmeans.debugLog(
-      "kmeans finished and generated \(clusterArgbs.count) clusters; \(clusterCount) were requested"
-    )
 
     var inputPixelToClusterPixel: [Int: Int] = [:]
     if returnInputPixelToClusterPixel {
-      let startTime = Date()
       for i in 0..<pixels.count {
         let inputPixel = pixels[i]
         let clusterIndex = clusterIndices[i]
@@ -716,35 +691,10 @@ final class ReferenceQuantizerWsmeans {
         let clusterPixel = pointProvider.toInt(cluster)
         inputPixelToClusterPixel[inputPixel] = clusterPixel
       }
-      let timeElapsed = abs(startTime.timeIntervalSinceNow)
-      ReferenceQuantizerWsmeans.debugLog("took \(timeElapsed) ms to create input to cluster map")
     }
 
-    var colorToCount: [Int: Int] = [:]
-    for i in 0..<clusterArgbs.count {
-      let key = clusterArgbs[i]
-      let value = clusterPopulations[i]
-      colorToCount[key] = value
-    }
-    return QuantizerResult(colorToCount, inputPixelToClusterPixel: inputPixelToClusterPixel)
-  }
-}
-
-private func referenceFillArray<T>(_ count: Int, _ callback: (_ index: Int) -> T) -> [T] {
-  var results: [T] = []
-  for index in 0..<count {
-    results.append(callback(index))
-  }
-  return results
-}
-
-private final class ReferenceRandomNumberWithSeed: RandomNumberGenerator {
-  init(_ seed: Int) {
-    srand48(seed)
-  }
-
-  func next() -> UInt64 {
-    return UInt64(drand48() * Double(Int.max))
+    return QuantizerResult(
+      orderedColorToCount: argbToPopulation, inputPixelToClusterPixel: inputPixelToClusterPixel)
   }
 }
 
@@ -757,10 +707,12 @@ final class ReferenceQuantizerCelebi {
   {
     let wu = ReferenceQuantizerWu()
     let wuResult = wu.quantize(pixels, maxColors)
+    // The distinct Wu colors, in the order that Wu created them, as in the Java library.
+    let wuClusters = wuResult.orderedColorToCount.map { $0.color }
     let wsmeansResult = ReferenceQuantizerWsmeans.quantize(
       pixels,
       maxColors,
-      startingClusters: Array(wuResult.colorToCount.keys).sorted(by: { $0 > $1 }),
+      startingClusters: wuClusters,
       pointProvider: ReferencePointProviderLab(),
       returnInputPixelToClusterPixel: returnInputPixelToClusterPixel
     )

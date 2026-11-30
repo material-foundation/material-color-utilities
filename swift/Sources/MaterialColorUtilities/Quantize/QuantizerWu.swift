@@ -36,15 +36,12 @@ public class QuantizerWu: Quantizer {
   )
     -> QuantizerResult
   {
-    constructHistogram(opaquePixels: pixels)
+    constructHistogram(pixels: pixels)
     computeMoments()
     let createBoxesResult = createBoxes(maxColors)
     let results = createResult(createBoxesResult.resultCount)
-    var colorToCount: [Int: Int] = [:]
-    for e in results {
-      colorToCount[e] = 0
-    }
-    return QuantizerResult(colorToCount)
+    // Duplicate colors are dropped and keep their first position, as in the Java LinkedHashMap.
+    return QuantizerResult(orderedColorToCount: results.map { (color: $0, count: 0) })
   }
 
   public static func getIndex(_ r: Int, _ g: Int, _ b: Int) -> Int {
@@ -84,12 +81,11 @@ public class QuantizerWu: Quantizer {
     }
   }
 
-  /// Builds the same histogram as `constructHistogram(_:)` does from the counts of the opaque
-  /// colors in `pixels` (`QuantizerMap` skips the other pixels), but straight from the pixels,
-  /// without counting them first.
+  /// Builds the same histogram as `constructHistogram(_:)` does from the counts of the distinct
+  /// colors in `pixels`, but straight from the pixels, without counting them first.
   ///
   /// The result is identical: every sum adds only whole numbers, which stay exact in any order.
-  func constructHistogram(opaquePixels pixels: [Int]) {
+  func constructHistogram(pixels: [Int]) {
     let size = QuantizerWu.totalSize
     var weights = [Int](repeating: 0, count: size)
     var momentsR = [Int](repeating: 0, count: size)
@@ -98,9 +94,6 @@ public class QuantizerWu: Quantizer {
     var moments = [Double](repeating: 0, count: size)
     let bitsToRemove = 8 - QuantizerWu.indexBits
     for pixel in pixels {
-      if ColorUtils.alphaFromArgb(pixel) < 255 {
-        continue
-      }
       let red = ColorUtils.redFromArgb(pixel)
       let green = ColorUtils.greenFromArgb(pixel)
       let blue = ColorUtils.blueFromArgb(pixel)
@@ -214,9 +207,10 @@ public class QuantizerWu: Quantizer {
       let cube = cubes[i]
       let weight = QuantizerWu.volume(cube, weights)
       if weight > 0 {
-        let r = Int(round(Double(QuantizerWu.volume(cube, momentsR)) / Double(weight)))
-        let g = Int(round(Double(QuantizerWu.volume(cube, momentsG)) / Double(weight)))
-        let b = Int(round(Double(QuantizerWu.volume(cube, momentsB)) / Double(weight)))
+        // Integer division truncates, as in the Java library.
+        let r = QuantizerWu.volume(cube, momentsR) / weight
+        let g = QuantizerWu.volume(cube, momentsG) / weight
+        let b = QuantizerWu.volume(cube, momentsB) / weight
         let color = ColorUtils.argbFromRgb(r, g, b)
         colors.append(color)
       }
@@ -238,9 +232,9 @@ public class QuantizerWu: Quantizer {
       + moments[QuantizerWu.getIndex(cube.r0, cube.g0, cube.b1)]
       - moments[QuantizerWu.getIndex(cube.r0, cube.g0, cube.b0)]
 
-    let hypotenuse = (dr * dr + dg * dg + db * db)
+    let hypotenuse = Double(dr) * Double(dr) + Double(dg) * Double(dg) + Double(db) * Double(db)
     let volume_ = QuantizerWu.volume(cube, weights)
-    return xx - Double(hypotenuse / volume_)
+    return xx - hypotenuse / Double(volume_)
   }
 
   public func cut(_ one: Box, _ two: Box) -> Bool {
@@ -323,7 +317,10 @@ public class QuantizerWu: Quantizer {
         continue
       }
 
-      var tempNumerator = Double((halfR * halfR) + (halfG * halfG) + (halfB * halfB))
+      // The products are computed in Double, in the same order as in the Java library.
+      var tempNumerator =
+        Double(halfR) * Double(halfR) + Double(halfG) * Double(halfG)
+        + Double(halfB) * Double(halfB)
       var tempDenominator = Double(halfW)
       var temp = tempNumerator / tempDenominator
 
@@ -336,7 +333,9 @@ public class QuantizerWu: Quantizer {
         continue
       }
 
-      tempNumerator = Double((halfR * halfR) + (halfG * halfG) + (halfB * halfB))
+      tempNumerator =
+        Double(halfR) * Double(halfR) + Double(halfG) * Double(halfG)
+        + Double(halfB) * Double(halfB)
       tempDenominator = Double(halfW)
       temp += (tempNumerator / tempDenominator)
 

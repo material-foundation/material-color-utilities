@@ -113,4 +113,35 @@ final class QuantizeCelibiTests: XCTestCase {
 
     XCTAssertEqual(result1, result2)
   }
+
+  func testBlackAndWhiteCheckerboardKeepsBothColors() {
+    // Regression test for b/586564515: Wu must not merge black and white into one grey.
+    let black = 0xff00_0000
+    let pixels = (0..<256).map { ($0 % 16 + $0 / 16) % 2 == 0 ? black : white }
+    let result = QuantizerCelebi().quantize(pixels, 128)
+
+    XCTAssertEqual(result.colorToCount, [black: 128, white: 128])
+  }
+
+  func testOrderedResultMatchesDictionary() {
+    let pixels = [red, red, green, green, green, blue, white, white, white, white]
+    let result = QuantizerCelebi().quantize(pixels, maxColors)
+
+    XCTAssertEqual(result.orderedColorToCount.count, result.colorToCount.count)
+    for entry in result.orderedColorToCount {
+      XCTAssertEqual(result.colorToCount[entry.color], entry.count)
+    }
+  }
+
+  func testOrderIsDeterministic() {
+    let pixels = (0..<1024).map { i in
+      0xff00_0000 | ((i * 37) % 256) << 16 | ((i * 91) % 256) << 8 | ((i * 13) % 256)
+    }
+    let first = QuantizerCelebi().quantize(pixels, 16).orderedColorToCount
+    for _ in 0..<5 {
+      let next = QuantizerCelebi().quantize(pixels, 16).orderedColorToCount
+      XCTAssertEqual(next.map { $0.color }, first.map { $0.color })
+      XCTAssertEqual(next.map { $0.count }, first.map { $0.count })
+    }
+  }
 }
