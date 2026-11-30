@@ -45,7 +45,9 @@ export class QuantizerCelebi {
    */
   static quantize(pixels: number[], maxColors: number): Map<number, number> {
     const wu = new QuantizerWu();
-    const wuResult = wu.quantize(pixels, maxColors);
+    // Like the Java library, starts k-means from the distinct Wu colors, in the
+    // order in which they first appear.
+    const wuResult = [...new Set(wu.quantize(pixels, maxColors))];
     return QuantizerWsmeans.quantize(pixels, wuResult, maxColors);
   }
 }

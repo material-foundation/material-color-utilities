@@ -20,6 +20,12 @@
  * and QuantizerCelebi as they were before they were optimized. The equivalence
  * test checks that the optimized quantizers return exactly the same results.
  * Do not change this file, except to fix it if it is not an exact copy.
+ *
+ * The only change since they were frozen is the alignment with the Java library
+ * (b/586564160): QuantizerMap keeps pixels that are not opaque, QuantizerWu
+ * averages each box with integer division, QuantizerWsmeans sorts each distance
+ * row by distance, and QuantizerCelebi starts k-means from the distinct Wu
+ * colors.
  */
 
 import * as utils from '../utils/color_utils.js';
@@ -45,10 +51,6 @@ export class ReferenceQuantizerMap {
     const countByColor = new Map<number, number>();
     for (let i = 0; i < pixels.length; i++) {
       const pixel = pixels[i];
-      const alpha = utils.alphaFromArgb(pixel);
-      if (alpha < 255) {
-        continue;
-      }
       countByColor.set(pixel, (countByColor.get(pixel) ?? 0) + 1);
     }
     return countByColor;
@@ -207,9 +209,10 @@ export class ReferenceQuantizerWu {
       const cube = this.cubes[i];
       const weight = this.volume(cube, this.weights);
       if (weight > 0) {
-        const r = Math.round(this.volume(cube, this.momentsR) / weight);
-        const g = Math.round(this.volume(cube, this.momentsG) / weight);
-        const b = Math.round(this.volume(cube, this.momentsB) / weight);
+        // Integer division, as in the Java library.
+        const r = Math.trunc(this.volume(cube, this.momentsR) / weight);
+        const g = Math.trunc(this.volume(cube, this.momentsG) / weight);
+        const b = Math.trunc(this.volume(cube, this.momentsB) / weight);
         const color = (255 << 24) | ((r & 0x0ff) << 16) | ((g & 0x0ff) << 8) |
             (b & 0x0ff);
         colors.push(color);
@@ -569,7 +572,9 @@ export class ReferenceQuantizerWsmeans {
           distanceToIndexMatrix[i][j].distance = distance;
           distanceToIndexMatrix[i][j].index = j;
         }
-        distanceToIndexMatrix[i].sort();
+        // Sorts by distance, as Java does. Array.prototype.sort is stable, like
+        // Java's Arrays.sort for objects, so equal distances keep their order.
+        distanceToIndexMatrix[i].sort((a, b) => a.distance - b.distance);
         for (let j = 0; j < clusterCount; j++) {
           indexMatrix[i][j] = distanceToIndexMatrix[i][j].index;
         }
@@ -737,7 +742,9 @@ export class ReferenceQuantizerCelebi {
    */
   static quantize(pixels: number[], maxColors: number): Map<number, number> {
     const wu = new ReferenceQuantizerWu();
-    const wuResult = wu.quantize(pixels, maxColors);
+    // Like the Java library, starts k-means from the distinct Wu colors, in the
+    // order in which they first appear.
+    const wuResult = [...new Set(wu.quantize(pixels, maxColors))];
     return ReferenceQuantizerWsmeans.quantize(pixels, wuResult, maxColors);
   }
 }

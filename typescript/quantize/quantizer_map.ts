@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-import * as utils from '../utils/color_utils.js';
-
 /**
  * Quantizes an image into a map, with keys of ARGB colors, and values of the
  * number of times that color appears in the image.
@@ -36,10 +34,6 @@ export class QuantizerMap {
     const countByColor = new Map<number, number>();
     for (let i = 0; i < pixels.length; i++) {
       const pixel = pixels[i];
-      const alpha = utils.alphaFromArgb(pixel);
-      if (alpha < 255) {
-        continue;
-      }
       countByColor.set(pixel, (countByColor.get(pixel) ?? 0) + 1);
     }
     return countByColor;

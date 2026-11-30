@@ -64,15 +64,11 @@ export class QuantizerWu {
     const momentsB = this.momentsB = new Float64Array(TOTAL_SIZE);
     const moments = this.moments = new Float64Array(TOTAL_SIZE);
 
-    // Adds each opaque pixel directly, skipping the others as QuantizerMap
-    // does. The sums only add whole numbers, so they are exactly the same as
-    // when adding count * value for each distinct color.
+    // Adds each pixel directly. The sums only add whole numbers, so they are
+    // exactly the same as when adding count * value for each distinct color.
     const bitsToRemove = 8 - INDEX_BITS;
     for (let i = 0; i < pixels.length; i++) {
       const pixel = pixels[i];
-      if (utils.alphaFromArgb(pixel) < 255) {
-        continue;
-      }
       const red = utils.redFromArgb(pixel);
       const green = utils.greenFromArgb(pixel);
       const blue = utils.blueFromArgb(pixel);
@@ -173,9 +169,10 @@ export class QuantizerWu {
       const cube = this.cubes[i];
       const weight = this.volume(cube, this.weights);
       if (weight > 0) {
-        const r = Math.round(this.volume(cube, this.momentsR) / weight);
-        const g = Math.round(this.volume(cube, this.momentsG) / weight);
-        const b = Math.round(this.volume(cube, this.momentsB) / weight);
+        // Integer division, as in the Java library.
+        const r = Math.trunc(this.volume(cube, this.momentsR) / weight);
+        const g = Math.trunc(this.volume(cube, this.momentsG) / weight);
+        const b = Math.trunc(this.volume(cube, this.momentsB) / weight);
         const color = (255 << 24) | ((r & 0x0ff) << 16) | ((g & 0x0ff) << 8) |
             (b & 0x0ff);
         colors.push(color);

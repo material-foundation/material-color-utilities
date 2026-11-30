@@ -148,11 +148,10 @@ export class QuantizerWsmeans {
       clusterIndices[i] = random.nextInt(clusterCount);
     }
 
-    // distances[i * clusterCount + j] is the distance between clusters i and j,
-    // and -1 for i == j. The previous implementation called sort() without a
-    // comparator on each row of objects. That compares their strings, which
-    // are all equal, so the stable sort kept the rows in index order. The rows
-    // are therefore left unsorted here, and the scan below checks every entry.
+    // Row i holds the distances from cluster i to all clusters, sorted. Like
+    // the previous implementation, the entry at position i is not rewritten in
+    // each iteration (it keeps its previous sorted value), so the rows and the
+    // scans below are the same.
     const distances = new Float64Array(clusterCount * clusterCount).fill(-1);
 
     const pixelCountSums = new Float64Array(clusterCount);
@@ -172,6 +171,7 @@ export class QuantizerWsmeans {
           distances[j * clusterCount + i] = distance;
           distances[i * clusterCount + j] = distance;
         }
+        distances.subarray(i * clusterCount, (i + 1) * clusterCount).sort();
       }
 
       let pointsMoved = 0;
@@ -189,8 +189,9 @@ export class QuantizerWsmeans {
         let minimumDistance = previousDistance;
         let newClusterIndex = -1;
         for (let j = 0; j < clusterCount; j++) {
+          // The row is sorted, so all later entries are too far as well.
           if (distances[row + j] >= limit) {
-            continue;
+            break;
           }
           const dL = pL - clusters[j * 3];
           const dA = pA - clusters[j * 3 + 1];

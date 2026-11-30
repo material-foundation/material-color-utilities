@@ -77,6 +77,27 @@ describe('QuantizerCelebi', () => {
     expect(answer.get(BLUE)).toBe(1);
   });
 
+  it('keeps black and white apart in a checkerboard', () => {
+    // A 16x16 checkerboard. The Java library used to merge it into one grey
+    // (b/586564515); all libraries must return both colors.
+    const pixels: number[] = [];
+    for (let i = 0; i < 256; i++) {
+      pixels.push((i % 16 + Math.floor(i / 16)) % 2 === 0 ? 0xff000000 : 0xffffffff);
+    }
+    const answer = QuantizerCelebi.quantize(pixels, 128);
+    expect(answer.size).toBe(2);
+    expect(answer.get(0xff000000)).toBe(128);
+    expect(answer.get(0xffffffff)).toBe(128);
+  });
+
+  it('counts pixels that are not opaque, as the Java library does', () => {
+    // Alpha is ignored: transparent black counts as black.
+    const answer = QuantizerCelebi.quantize([0x00000000, 0x00000000, RED], 128);
+    expect(answer.size).toBe(2);
+    expect(answer.get(0xff000000)).toBe(2);
+    expect(answer.get(RED)).toBe(1);
+  });
+
   it('produces identical clusters across repeated runs', () => {
     const pixels = createGradientPixels();
 
