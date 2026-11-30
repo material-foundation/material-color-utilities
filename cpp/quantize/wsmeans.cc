@@ -20,29 +20,59 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
-#include <set>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "cpp/quantize/lab.h"
+#include "cpp/utils/utils.h"
 
-constexpr int kMaxIterations = 100;
-constexpr double kMinDeltaE = 3.0;
+constexpr int kMaxIterations = 10;
+constexpr double kMinMovementDistance = 3.0;
 
 namespace material_color_utilities {
 
-struct Swatch {
-  Argb argb = 0;
-  int population = 0;
+namespace {
 
-  bool operator<(const Swatch& b) const { return population > b.population; }
+// A port of java.util.Random, so that the initial cluster assignment, and
+// therefore the result, is the same as in the Java library.
+class JavaRandom {
+ public:
+  explicit JavaRandom(int64_t seed)
+      : seed_((static_cast<uint64_t>(seed) ^ kMultiplier) & kMask) {}
+
+  // Returns a value in [0, bound), as java.util.Random.nextInt(int bound).
+  // `bound` must be positive.
+  int32_t NextInt(int32_t bound) {
+    int32_t r = Next(31);
+    int32_t m = bound - 1;
+    if ((bound & m) == 0) {
+      return static_cast<int32_t>((bound * static_cast<int64_t>(r)) >> 31);
+    }
+    for (int32_t u = r;
+         static_cast<int32_t>(static_cast<uint32_t>(u) -
+                              static_cast<uint32_t>(r = u % bound) +
+                              static_cast<uint32_t>(m)) < 0;
+         u = Next(31)) {
+    }
+    return r;
+  }
+
+ private:
+  static constexpr uint64_t kMultiplier = 0x5DEECE66DULL;
+  static constexpr uint64_t kAddend = 0xBULL;
+  static constexpr uint64_t kMask = (1ULL << 48) - 1;
+
+  int32_t Next(int bits) {
+    seed_ = (seed_ * kMultiplier + kAddend) & kMask;
+    return static_cast<int32_t>(seed_ >> (48 - bits));
+  }
+
+  uint64_t seed_;
 };
+
+}  // namespace
 
 QuantizerResult QuantizeWsmeans(const std::vector<Argb>& input_pixels,
                                 const std::vector<Argb>& starting_clusters,
@@ -56,14 +86,16 @@ QuantizerResult QuantizeWsmeans(const std::vector<Argb>& input_pixels,
     max_colors = 256;
   }
 
-  uint32_t pixel_count = input_pixels.size();
+  // Uses a seeded random number generator to ensure consistent results.
+  JavaRandom random(0x42688);
+
   // The distinct colors, in the order that they first appear, with their Lab
   // points and counts. The map gives the index of each color in `pixels`.
   absl::flat_hash_map<Argb, int> pixel_to_index;
-  std::vector<uint32_t> pixels;
-  pixels.reserve(pixel_count);
+  std::vector<Argb> pixels;
+  pixels.reserve(input_pixels.size());
   std::vector<Lab> points;
-  points.reserve(pixel_count);
+  points.reserve(input_pixels.size());
   std::vector<int> counts;
   for (Argb pixel : input_pixels) {
     auto [it, inserted] =
@@ -76,79 +108,68 @@ QuantizerResult QuantizeWsmeans(const std::vector<Argb>& input_pixels,
       counts[it->second]++;
     }
   }
+  int point_count = points.size();
 
-  int cluster_count = std::min((int)max_colors, (int)points.size());
-
-  if (!starting_clusters.empty()) {
-    cluster_count = std::min(cluster_count, (int)starting_clusters.size());
+  // As in the Java library, no clusters are made up: the number of clusters is
+  // limited by the number of starting clusters.
+  int cluster_count = std::min(static_cast<int>(max_colors), point_count);
+  cluster_count =
+      std::min(cluster_count, static_cast<int>(starting_clusters.size()));
+  if (cluster_count == 0) {
+    return QuantizerResult();
   }
 
-  int pixel_count_sums[256] = {};
   std::vector<Lab> clusters;
-  clusters.reserve(starting_clusters.size());
-  for (int argb : starting_clusters) {
-    clusters.push_back(LabFromInt(argb));
+  clusters.reserve(cluster_count);
+  for (int i = 0; i < cluster_count; i++) {
+    clusters.push_back(LabFromInt(starting_clusters[i]));
   }
 
-  srand(42688);
-  int additional_clusters_needed = cluster_count - clusters.size();
-  if (starting_clusters.empty() && additional_clusters_needed > 0) {
-    for (int i = 0; i < additional_clusters_needed; i++) {
-      // Adds a random Lab color to clusters.
-      double l = rand() / (static_cast<double>(RAND_MAX)) * (100.0) + 0.0;
-      double a =
-          rand() / (static_cast<double>(RAND_MAX)) * (100.0 - -100.0) - 100.0;
-      double b =
-          rand() / (static_cast<double>(RAND_MAX)) * (100.0 - -100.0) - 100.0;
-      clusters.push_back({l, a, b});
-    }
+  std::vector<int> cluster_indices(point_count);
+  for (int i = 0; i < point_count; i++) {
+    cluster_indices[i] = random.NextInt(cluster_count);
   }
 
-  std::vector<int> cluster_indices;
-  cluster_indices.reserve(points.size());
+  // The distances between clusters, one row per cluster, in a flat array. As
+  // in the Java library, each row is sorted in place, and the diagonal is
+  // never written, so this matrix is kept between iterations, and the
+  // diagonal slot of a row keeps whatever distance the last sort left there.
+  // The Java library also keeps the index of each distance, but never reads
+  // it, so only the distances are kept here. Equal distances cannot be told
+  // apart, so sorting plain numbers gives the same rows as Java's stable sort
+  // of objects.
+  std::vector<double> distance_matrix(
+      static_cast<size_t>(cluster_count) * cluster_count, -1.0);
 
-  srand(42688);
-  for (size_t i = 0; i < points.size(); i++) {
-    cluster_indices.push_back(rand() % cluster_count);
-  }
-
-  // The distance between each pair of clusters, one row per cluster, in a
-  // flat array. The rows are kept in cluster order, not sorted.
-  std::vector<double> cluster_distances(
-      static_cast<size_t>(cluster_count) * cluster_count, 0.0);
-
+  std::vector<int> pixel_count_sums(cluster_count, 0);
   for (int iteration = 0; iteration < kMaxIterations; iteration++) {
-    // Calculate cluster distances
     for (int i = 0; i < cluster_count; i++) {
-      double* row = &cluster_distances[static_cast<size_t>(i) * cluster_count];
-      row[i] = 0;
+      double* row = &distance_matrix[static_cast<size_t>(i) * cluster_count];
       for (int j = i + 1; j < cluster_count; j++) {
         double distance = clusters[i].DeltaE(clusters[j]);
-
-        cluster_distances[static_cast<size_t>(j) * cluster_count + i] =
-            distance;
+        distance_matrix[static_cast<size_t>(j) * cluster_count + i] = distance;
         row[j] = distance;
       }
+      std::sort(row, row + cluster_count);
     }
 
-    // Reassign points
-    bool color_moved = false;
-    for (size_t i = 0; i < points.size(); i++) {
+    int points_moved = 0;
+    for (int i = 0; i < point_count; i++) {
       Lab point = points[i];
-
       int previous_cluster_index = cluster_indices[i];
       Lab previous_cluster = clusters[previous_cluster_index];
       double previous_distance = point.DeltaE(previous_cluster);
+
       double minimum_distance = previous_distance;
       int new_cluster_index = -1;
-
-      const double* previous_cluster_distances =
-          &cluster_distances[static_cast<size_t>(previous_cluster_index) *
-                             cluster_count];
-      for (int j = 0; j < cluster_count; j++) {
-        if (previous_cluster_distances[j] >= 4 * previous_distance) {
-          continue;
-        }
+      // As in the Java library, the j-th smallest distance of the row decides
+      // whether cluster j is measured. The row is sorted, so once a distance
+      // is too far, so are all the distances after it.
+      const double* row =
+          &distance_matrix[static_cast<size_t>(previous_cluster_index) *
+                           cluster_count];
+      double limit = 4 * previous_distance;
+      for (int j = 0; j < cluster_count && row[j] < limit; j++) {
         double distance = point.DeltaE(clusters[j]);
         if (distance < minimum_distance) {
           minimum_distance = distance;
@@ -156,36 +177,31 @@ QuantizerResult QuantizeWsmeans(const std::vector<Argb>& input_pixels,
         }
       }
       if (new_cluster_index != -1) {
-        double distanceChange =
-            abs(sqrt(minimum_distance) - sqrt(previous_distance));
-        if (distanceChange > kMinDeltaE) {
-          color_moved = true;
+        double distance_change = std::abs(std::sqrt(minimum_distance) -
+                                          std::sqrt(previous_distance));
+        if (distance_change > kMinMovementDistance) {
+          points_moved++;
           cluster_indices[i] = new_cluster_index;
         }
       }
     }
 
-    if (!color_moved && (iteration != 0)) {
+    if (points_moved == 0 && iteration != 0) {
       break;
     }
 
-    // Recalculate cluster centers
-    double component_a_sums[256] = {};
-    double component_b_sums[256] = {};
-    double component_c_sums[256] = {};
-    for (int i = 0; i < cluster_count; i++) {
-      pixel_count_sums[i] = 0;
-    }
-
-    for (size_t i = 0; i < points.size(); i++) {
-      int clusterIndex = cluster_indices[i];
+    std::vector<double> component_a_sums(cluster_count, 0.0);
+    std::vector<double> component_b_sums(cluster_count, 0.0);
+    std::vector<double> component_c_sums(cluster_count, 0.0);
+    std::fill(pixel_count_sums.begin(), pixel_count_sums.end(), 0);
+    for (int i = 0; i < point_count; i++) {
+      int cluster_index = cluster_indices[i];
       Lab point = points[i];
       int count = counts[i];
-
-      pixel_count_sums[clusterIndex] += count;
-      component_a_sums[clusterIndex] += (point.l * count);
-      component_b_sums[clusterIndex] += (point.a * count);
-      component_c_sums[clusterIndex] += (point.b * count);
+      pixel_count_sums[cluster_index] += count;
+      component_a_sums[cluster_index] += (point.l * count);
+      component_b_sums[cluster_index] += (point.a * count);
+      component_c_sums[cluster_index] += (point.b * count);
     }
 
     for (int i = 0; i < cluster_count; i++) {
@@ -201,48 +217,26 @@ QuantizerResult QuantizeWsmeans(const std::vector<Argb>& input_pixels,
     }
   }
 
-  std::vector<Swatch> swatches;
-  std::vector<Argb> cluster_argbs;
-  std::vector<Argb> all_cluster_argbs;
+  // As in the Java library, a color that is made by more than one cluster
+  // keeps the population of the first cluster.
+  std::map<Argb, uint32_t> color_to_count;
+  std::vector<Argb> cluster_argbs(cluster_count);
   for (int i = 0; i < cluster_count; i++) {
     Argb possible_new_cluster = IntFromLab(clusters[i]);
-    all_cluster_argbs.push_back(possible_new_cluster);
+    cluster_argbs[i] = possible_new_cluster;
 
     int count = pixel_count_sums[i];
     if (count == 0) {
       continue;
     }
-    int use_new_cluster = 1;
-    for (size_t j = 0; j < swatches.size(); j++) {
-      if (swatches[j].argb == possible_new_cluster) {
-        swatches[j].population += count;
-        use_new_cluster = 0;
-        break;
-      }
-    }
-
-    if (use_new_cluster == 0) {
-      continue;
-    }
-    cluster_argbs.push_back(possible_new_cluster);
-    swatches.push_back({possible_new_cluster, count});
-  }
-  std::sort(swatches.begin(), swatches.end());
-
-  // Constructs the quantizer result to return.
-
-  std::map<Argb, uint32_t> color_to_count;
-  for (size_t i = 0; i < swatches.size(); i++) {
-    color_to_count[swatches[i].argb] = swatches[i].population;
+    color_to_count.try_emplace(possible_new_cluster, count);
   }
 
   // The input colors are distinct, so the map can be filled in key order, with
   // each new entry placed at the end, instead of searching for each key.
-  std::vector<std::pair<Argb, Argb>> pixel_to_cluster_pixel;
-  pixel_to_cluster_pixel.reserve(points.size());
-  for (size_t i = 0; i < points.size(); i++) {
-    pixel_to_cluster_pixel.push_back(
-        {pixels[i], all_cluster_argbs[cluster_indices[i]]});
+  std::vector<std::pair<Argb, Argb>> pixel_to_cluster_pixel(point_count);
+  for (int i = 0; i < point_count; i++) {
+    pixel_to_cluster_pixel[i] = {pixels[i], cluster_argbs[cluster_indices[i]]};
   }
   std::sort(pixel_to_cluster_pixel.begin(), pixel_to_cluster_pixel.end());
   std::map<Argb, Argb> input_pixel_to_cluster_pixel;

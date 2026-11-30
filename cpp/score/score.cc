@@ -85,8 +85,10 @@ std::vector<Argb> RankedSuggestions(
     double score = proportion_score + chroma_score;
     scored_hcts.push_back({hct, score});
   }
-  // Sorted so that colors with higher scores come first.
-  sort(scored_hcts.begin(), scored_hcts.end(), CompareScoredHCT);
+  // Sorted so that colors with higher scores come first. As in the Java
+  // library, the sort is stable, so colors with the same score keep the input
+  // order.
+  std::stable_sort(scored_hcts.begin(), scored_hcts.end(), CompareScoredHCT);
 
   // Iterates through potential hue differences in degrees in order to select
   // the colors with the largest distribution of hues possible. Starting at

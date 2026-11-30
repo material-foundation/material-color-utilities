@@ -17,12 +17,14 @@
 // Checks that the optimized quantizers return exactly what the reference
 // implementations below return. The reference implementations are frozen
 // copies of `LabFromInt`, `QuantizeWsmeans` and `QuantizeCelebi` from before
-// they were optimized, including their use of `srand()` and `rand()`.
+// they were optimized. The only change since they were frozen is the
+// alignment with the Java reference (b/586564671): a java.util.Random port
+// instead of `srand()` and `rand()`, 10 iterations, no random clusters,
+// stable row sorts, non-opaque pixels kept and distinct Wu starting clusters.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -30,6 +32,7 @@
 
 #include "testing/base/public/gunit.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "cpp/quantize/celebi.h"
 #include "cpp/quantize/lab.h"
 #include "cpp/quantize/wsmeans.h"
@@ -86,29 +89,53 @@ Lab ReferenceLabFromInt(const Argb argb) {
   return {l, a, b};
 }
 
-struct ReferenceSwatch {
-  Argb argb = 0;
-  int population = 0;
+class ReferenceJavaRandom {
+ public:
+  explicit ReferenceJavaRandom(int64_t seed)
+      : seed_((static_cast<uint64_t>(seed) ^ kMultiplier) & kMask) {}
 
-  bool operator<(const ReferenceSwatch& b) const {
-    return population > b.population;
+  int32_t NextInt(int32_t bound) {
+    int32_t r = Next(31);
+    int32_t m = bound - 1;
+    if ((bound & m) == 0) {
+      return static_cast<int32_t>((bound * static_cast<int64_t>(r)) >> 31);
+    }
+    for (int32_t u = r;
+         static_cast<int32_t>(static_cast<uint32_t>(u) -
+                              static_cast<uint32_t>(r = u % bound) +
+                              static_cast<uint32_t>(m)) < 0;
+         u = Next(31)) {
+    }
+    return r;
   }
+
+ private:
+  static constexpr uint64_t kMultiplier = 0x5DEECE66DULL;
+  static constexpr uint64_t kAddend = 0xBULL;
+  static constexpr uint64_t kMask = (1ULL << 48) - 1;
+
+  int32_t Next(int bits) {
+    seed_ = (seed_ * kMultiplier + kAddend) & kMask;
+    return static_cast<int32_t>(seed_ >> (48 - bits));
+  }
+
+  uint64_t seed_;
 };
 
-struct ReferenceDistanceToIndex {
-  double distance = 0.0;
-  int index = 0;
+struct ReferenceDistance {
+  int index = -1;
+  double distance = -1;
 
-  bool operator<(const ReferenceDistanceToIndex& a) const {
-    return distance < a.distance;
+  bool operator<(const ReferenceDistance& other) const {
+    return distance < other.distance;
   }
 };
 
 QuantizerResult ReferenceQuantizeWsmeans(
     const std::vector<Argb>& input_pixels,
     const std::vector<Argb>& starting_clusters, uint16_t max_colors) {
-  constexpr int kMaxIterations = 100;
-  constexpr double kMinDeltaE = 3.0;
+  constexpr int kMaxIterations = 10;
+  constexpr double kMinMovementDistance = 3.0;
 
   if (max_colors == 0 || input_pixels.empty()) {
     return QuantizerResult();
@@ -118,95 +145,71 @@ QuantizerResult ReferenceQuantizeWsmeans(
     max_colors = 256;
   }
 
-  uint32_t pixel_count = input_pixels.size();
-  absl::flat_hash_map<Argb, int> pixel_to_count;
-  std::vector<uint32_t> pixels;
-  pixels.reserve(pixel_count);
-  std::vector<Lab> points;
-  points.reserve(pixel_count);
-  for (Argb pixel : input_pixels) {
-    absl::flat_hash_map<Argb, int>::iterator it = pixel_to_count.find(pixel);
-    if (it != pixel_to_count.end()) {
-      it->second++;
+  ReferenceJavaRandom random(0x42688);
 
-    } else {
+  absl::flat_hash_map<Argb, int> pixel_to_count;
+  std::vector<Argb> pixels;
+  std::vector<Lab> points;
+  for (Argb pixel : input_pixels) {
+    auto [it, inserted] = pixel_to_count.try_emplace(pixel, 1);
+    if (inserted) {
       pixels.push_back(pixel);
       points.push_back(ReferenceLabFromInt(pixel));
-      pixel_to_count[pixel] = 1;
+    } else {
+      it->second++;
     }
   }
+  int point_count = points.size();
 
-  int cluster_count = std::min((int)max_colors, (int)points.size());
-
-  if (!starting_clusters.empty()) {
-    cluster_count = std::min(cluster_count, (int)starting_clusters.size());
+  std::vector<int> counts(point_count);
+  for (int i = 0; i < point_count; i++) {
+    counts[i] = pixel_to_count[pixels[i]];
   }
 
-  int pixel_count_sums[256] = {};
+  int cluster_count = std::min(static_cast<int>(max_colors), point_count);
+  cluster_count =
+      std::min(cluster_count, static_cast<int>(starting_clusters.size()));
+  if (cluster_count == 0) {
+    return QuantizerResult();
+  }
+
   std::vector<Lab> clusters;
-  clusters.reserve(starting_clusters.size());
-  for (int argb : starting_clusters) {
-    clusters.push_back(ReferenceLabFromInt(argb));
+  clusters.reserve(cluster_count);
+  for (int i = 0; i < cluster_count; i++) {
+    clusters.push_back(ReferenceLabFromInt(starting_clusters[i]));
   }
 
-  srand(42688);
-  int additional_clusters_needed = cluster_count - clusters.size();
-  if (starting_clusters.empty() && additional_clusters_needed > 0) {
-    for (int i = 0; i < additional_clusters_needed; i++) {
-      double l = rand() / (static_cast<double>(RAND_MAX)) * (100.0) + 0.0;
-      double a =
-          rand() / (static_cast<double>(RAND_MAX)) * (100.0 - -100.0) - 100.0;
-      double b =
-          rand() / (static_cast<double>(RAND_MAX)) * (100.0 - -100.0) - 100.0;
-      clusters.push_back({l, a, b});
-    }
+  std::vector<int> cluster_indices(point_count);
+  for (int i = 0; i < point_count; i++) {
+    cluster_indices[i] = random.NextInt(cluster_count);
   }
 
-  std::vector<int> cluster_indices;
-  cluster_indices.reserve(points.size());
+  std::vector<std::vector<ReferenceDistance>> distance_to_index_matrix(
+      cluster_count, std::vector<ReferenceDistance>(cluster_count));
 
-  srand(42688);
-  for (size_t i = 0; i < points.size(); i++) {
-    cluster_indices.push_back(rand() % cluster_count);
-  }
-
-  std::vector<std::vector<int>> index_matrix(
-      cluster_count, std::vector<int>(cluster_count, 0));
-
-  std::vector<std::vector<ReferenceDistanceToIndex>> distance_to_index_matrix(
-      cluster_count, std::vector<ReferenceDistanceToIndex>(cluster_count));
-
+  std::vector<int> pixel_count_sums(cluster_count, 0);
   for (int iteration = 0; iteration < kMaxIterations; iteration++) {
     for (int i = 0; i < cluster_count; i++) {
-      distance_to_index_matrix[i][i].distance = 0;
-      distance_to_index_matrix[i][i].index = i;
       for (int j = i + 1; j < cluster_count; j++) {
         double distance = clusters[i].DeltaE(clusters[j]);
-
         distance_to_index_matrix[j][i].distance = distance;
         distance_to_index_matrix[j][i].index = i;
         distance_to_index_matrix[i][j].distance = distance;
         distance_to_index_matrix[i][j].index = j;
       }
-
-      std::vector<ReferenceDistanceToIndex> row = distance_to_index_matrix[i];
-      std::sort(row.begin(), row.end());
-
-      for (int j = 0; j < cluster_count; j++) {
-        index_matrix[i][j] = row[j].index;
-      }
+      std::stable_sort(distance_to_index_matrix[i].begin(),
+                       distance_to_index_matrix[i].end());
     }
 
-    bool color_moved = false;
-    for (size_t i = 0; i < points.size(); i++) {
+    int points_moved = 0;
+    for (int i = 0; i < point_count; i++) {
       Lab point = points[i];
-
       int previous_cluster_index = cluster_indices[i];
       Lab previous_cluster = clusters[previous_cluster_index];
       double previous_distance = point.DeltaE(previous_cluster);
+
       double minimum_distance = previous_distance;
       int new_cluster_index = -1;
-
       for (int j = 0; j < cluster_count; j++) {
         if (distance_to_index_matrix[previous_cluster_index][j].distance >=
             4 * previous_distance) {
@@ -219,35 +222,31 @@ QuantizerResult ReferenceQuantizeWsmeans(
         }
       }
       if (new_cluster_index != -1) {
-        double distanceChange =
-            abs(sqrt(minimum_distance) - sqrt(previous_distance));
-        if (distanceChange > kMinDeltaE) {
-          color_moved = true;
+        double distance_change = std::abs(std::sqrt(minimum_distance) -
+                                          std::sqrt(previous_distance));
+        if (distance_change > kMinMovementDistance) {
+          points_moved++;
           cluster_indices[i] = new_cluster_index;
         }
       }
     }
 
-    if (!color_moved && (iteration != 0)) {
+    if (points_moved == 0 && iteration != 0) {
       break;
     }
 
-    double component_a_sums[256] = {};
-    double component_b_sums[256] = {};
-    double component_c_sums[256] = {};
-    for (int i = 0; i < cluster_count; i++) {
-      pixel_count_sums[i] = 0;
-    }
-
-    for (size_t i = 0; i < points.size(); i++) {
-      int clusterIndex = cluster_indices[i];
+    std::vector<double> component_a_sums(cluster_count, 0.0);
+    std::vector<double> component_b_sums(cluster_count, 0.0);
+    std::vector<double> component_c_sums(cluster_count, 0.0);
+    std::fill(pixel_count_sums.begin(), pixel_count_sums.end(), 0);
+    for (int i = 0; i < point_count; i++) {
+      int cluster_index = cluster_indices[i];
       Lab point = points[i];
-      int count = pixel_to_count[pixels[i]];
-
-      pixel_count_sums[clusterIndex] += count;
-      component_a_sums[clusterIndex] += (point.l * count);
-      component_b_sums[clusterIndex] += (point.a * count);
-      component_c_sums[clusterIndex] += (point.b * count);
+      int count = counts[i];
+      pixel_count_sums[cluster_index] += count;
+      component_a_sums[cluster_index] += (point.l * count);
+      component_b_sums[cluster_index] += (point.a * count);
+      component_c_sums[cluster_index] += (point.b * count);
     }
 
     for (int i = 0; i < cluster_count; i++) {
@@ -263,45 +262,22 @@ QuantizerResult ReferenceQuantizeWsmeans(
     }
   }
 
-  std::vector<ReferenceSwatch> swatches;
-  std::vector<Argb> cluster_argbs;
-  std::vector<Argb> all_cluster_argbs;
+  std::map<Argb, uint32_t> color_to_count;
+  std::vector<Argb> cluster_argbs(cluster_count);
   for (int i = 0; i < cluster_count; i++) {
     Argb possible_new_cluster = IntFromLab(clusters[i]);
-    all_cluster_argbs.push_back(possible_new_cluster);
+    cluster_argbs[i] = possible_new_cluster;
 
     int count = pixel_count_sums[i];
     if (count == 0) {
       continue;
     }
-    int use_new_cluster = 1;
-    for (size_t j = 0; j < swatches.size(); j++) {
-      if (swatches[j].argb == possible_new_cluster) {
-        swatches[j].population += count;
-        use_new_cluster = 0;
-        break;
-      }
-    }
-
-    if (use_new_cluster == 0) {
-      continue;
-    }
-    cluster_argbs.push_back(possible_new_cluster);
-    swatches.push_back({possible_new_cluster, count});
-  }
-  std::sort(swatches.begin(), swatches.end());
-
-  std::map<Argb, uint32_t> color_to_count;
-  for (size_t i = 0; i < swatches.size(); i++) {
-    color_to_count[swatches[i].argb] = swatches[i].population;
+    color_to_count.try_emplace(possible_new_cluster, count);
   }
 
   std::map<Argb, Argb> input_pixel_to_cluster_pixel;
-  for (size_t i = 0; i < points.size(); i++) {
-    int pixel = pixels[i];
-    int cluster_index = cluster_indices[i];
-    int cluster_argb = all_cluster_argbs[cluster_index];
-    input_pixel_to_cluster_pixel[pixel] = cluster_argb;
+  for (int i = 0; i < point_count; i++) {
+    input_pixel_to_cluster_pixel[pixels[i]] = cluster_argbs[cluster_indices[i]];
   }
 
   return {color_to_count, input_pixel_to_cluster_pixel};
@@ -312,29 +288,18 @@ QuantizerResult ReferenceQuantizeCelebi(const std::vector<Argb>& pixels,
   if (max_colors == 0 || pixels.empty()) {
     return QuantizerResult();
   }
-
   if (max_colors > 256) {
     max_colors = 256;
   }
-
-  int pixel_count = pixels.size();
-
-  std::vector<Argb> opaque_pixels;
-  opaque_pixels.reserve(pixel_count);
-  for (int i = 0; i < pixel_count; i++) {
-    int pixel = pixels[i];
-    if (!IsOpaque(pixel)) {
-      continue;
+  std::vector<Argb> wu_result = QuantizeWu(pixels, max_colors);
+  std::vector<Argb> starting_clusters;
+  absl::flat_hash_set<Argb> seen;
+  for (Argb argb : wu_result) {
+    if (seen.insert(argb).second) {
+      starting_clusters.push_back(argb);
     }
-    opaque_pixels.push_back(pixel);
   }
-
-  std::vector<Argb> wu_result = QuantizeWu(opaque_pixels, max_colors);
-
-  QuantizerResult result =
-      ReferenceQuantizeWsmeans(opaque_pixels, wu_result, max_colors);
-
-  return result;
+  return ReferenceQuantizeWsmeans(pixels, starting_clusters, max_colors);
 }
 
 // ---------------------------------------------------------------------------

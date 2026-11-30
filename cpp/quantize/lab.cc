@@ -24,36 +24,18 @@
 
 namespace material_color_utilities {
 
-Argb IntFromLab(const Lab lab) {
+namespace {
+
+double LabInvf(double ft) {
   double e = 216.0 / 24389.0;
   double kappa = 24389.0 / 27.0;
-  double ke = 8.0;
-
-  double fy = (lab.l + 16.0) / 116.0;
-  double fx = (lab.a / 500.0) + fy;
-  double fz = fy - (lab.b / 200.0);
-  double fx3 = fx * fx * fx;
-  double x_normalized = (fx3 > e) ? fx3 : (116.0 * fx - 16.0) / kappa;
-  double y_normalized = (lab.l > ke) ? fy * fy * fy : (lab.l / kappa);
-  double fz3 = fz * fz * fz;
-  double z_normalized = (fz3 > e) ? fz3 : (116.0 * fz - 16.0) / kappa;
-  double x = x_normalized * kWhitePointD65[0];
-  double y = y_normalized * kWhitePointD65[1];
-  double z = z_normalized * kWhitePointD65[2];
-
-  // intFromXyz
-  double rL = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-  double gL = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-  double bL = 0.0557 * x - 0.2040 * y + 1.0570 * z;
-
-  int red = Delinearized(rL);
-  int green = Delinearized(gL);
-  int blue = Delinearized(bL);
-
-  return ArgbFromRgb(red, green, blue);
+  double ft3 = ft * ft * ft;
+  if (ft3 > e) {
+    return ft3;
+  } else {
+    return (116 * ft - 16) / kappa;
+  }
 }
-
-namespace {
 
 // Linearized() of each 8-bit channel value, computed once with the same
 // formula, so a lookup returns exactly what Linearized() returns.
@@ -69,6 +51,33 @@ const std::array<double, 256>& LinearizedTable() {
 }
 
 }  // namespace
+
+// Same as ColorUtils.argbFromLab in the Java library.
+Argb IntFromLab(const Lab lab) {
+  double fy = (lab.l + 16.0) / 116.0;
+  double fx = lab.a / 500.0 + fy;
+  double fz = fy - lab.b / 200.0;
+  double x_normalized = LabInvf(fx);
+  double y_normalized = LabInvf(fy);
+  double z_normalized = LabInvf(fz);
+  double x = x_normalized * kWhitePointD65[0];
+  double y = y_normalized * kWhitePointD65[1];
+  double z = z_normalized * kWhitePointD65[2];
+
+  // ArgbFromXyz
+  double r_l = 3.2413774792388685 * x + -1.5376652402851851 * y +
+               -0.49885366846268053 * z;
+  double g_l = -0.9691452513005321 * x + 1.8758853451067872 * y +
+               0.04156585616912061 * z;
+  double b_l = 0.05562093689691305 * x + -0.20395524564742123 * y +
+               1.0571799111220335 * z;
+
+  int red = Delinearized(r_l);
+  int green = Delinearized(g_l);
+  int blue = Delinearized(b_l);
+
+  return ArgbFromRgb(red, green, blue);
+}
 
 Lab LabFromInt(const Argb argb) {
   int red = (argb & 0x00ff0000) >> 16;

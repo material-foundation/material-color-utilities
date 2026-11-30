@@ -16,11 +16,10 @@
 
 #include "cpp/quantize/celebi.h"
 
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "cpp/quantize/wsmeans.h"
 #include "cpp/quantize/wu.h"
 #include "cpp/utils/utils.h"
@@ -37,22 +36,22 @@ QuantizerResult QuantizeCelebi(const std::vector<Argb>& pixels,
     max_colors = 256;
   }
 
-  int pixel_count = pixels.size();
+  // As in the Java library, pixels that are not opaque are quantized too.
+  std::vector<Argb> wu_result = QuantizeWu(pixels, max_colors);
 
-  std::vector<Argb> opaque_pixels;
-  opaque_pixels.reserve(pixel_count);
-  for (int i = 0; i < pixel_count; i++) {
-    int pixel = pixels[i];
-    if (!IsOpaque(pixel)) {
-      continue;
+  // The Java library puts the Wu result in a LinkedHashMap, so the starting
+  // clusters are the unique Wu colors, in the order that they first appear.
+  std::vector<Argb> starting_clusters;
+  starting_clusters.reserve(wu_result.size());
+  absl::flat_hash_set<Argb> seen;
+  for (Argb argb : wu_result) {
+    if (seen.insert(argb).second) {
+      starting_clusters.push_back(argb);
     }
-    opaque_pixels.push_back(pixel);
   }
 
-  std::vector<Argb> wu_result = QuantizeWu(opaque_pixels, max_colors);
-
   QuantizerResult result =
-      QuantizeWsmeans(opaque_pixels, wu_result, max_colors);
+      QuantizeWsmeans(pixels, starting_clusters, max_colors);
 
   return result;
 }
