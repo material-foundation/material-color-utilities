@@ -195,7 +195,8 @@ class QuantizerWu : Quantizer {
         moments[getIndex(cube.r0, cube.g1, cube.b1)] +
         moments[getIndex(cube.r0, cube.g1, cube.b0)] +
         moments[getIndex(cube.r0, cube.g0, cube.b1)] - moments[getIndex(cube.r0, cube.g0, cube.b0)])
-    val hypotenuse = dr * dr + dg * dg + db * db
+    // The products can be larger than an Int, so they are computed in Double.
+    val hypotenuse = dr.toDouble() * dr + dg.toDouble() * dg + db.toDouble() * db
     val volume = volume(cube, weights)
     return xx - hypotenuse / volume.toDouble()
   }
@@ -281,7 +282,10 @@ class QuantizerWu : Quantizer {
       if (halfW == 0) {
         continue
       }
-      var tempNumerator = (halfR * halfR + halfG * halfG + halfB * halfB).toDouble()
+      // The products can be larger than an Int, so they are computed in Double, as in the other
+      // MCU libraries.
+      var tempNumerator =
+        halfR.toDouble() * halfR + halfG.toDouble() * halfG + halfB.toDouble() * halfB
       var tempDenominator = halfW.toDouble()
       var temp = tempNumerator / tempDenominator
       halfR = wholeR - halfR
@@ -291,7 +295,7 @@ class QuantizerWu : Quantizer {
       if (halfW == 0) {
         continue
       }
-      tempNumerator = (halfR * halfR + halfG * halfG + halfB * halfB).toDouble()
+      tempNumerator = halfR.toDouble() * halfR + halfG.toDouble() * halfG + halfB.toDouble() * halfB
       tempDenominator = halfW.toDouble()
       temp += tempNumerator / tempDenominator
       if (temp > max) {
