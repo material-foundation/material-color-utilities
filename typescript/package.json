@@ -2,7 +2,8 @@
   "name": "@material/material-color-utilities",
   "version": "0.4.0",
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://us-npm.pkg.dev/oss-exit-gate-prod/material-color-utilities--npm/"
   },
   "description": "Algorithms and utilities that power the Material Design 3 (M3) color system, including choosing theme colors from images and creating tones of colors; all in a new color space.",
   "keywords": [
@@ -45,7 +46,8 @@
   "scripts": {
     "build": "wireit",
     "build:ts": "wireit",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "release:exit-gate": "bash ./scripts/release-exit-gate.sh"
   },
   "wireit": {
     "build": {
