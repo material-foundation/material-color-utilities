@@ -115,7 +115,8 @@ public class Hct: Equatable, Hashable {
     return Hct(argb)
   }
 
-  func toInt() -> Int {
+  /// The ARGB representation of this color.
+  public func toInt() -> Int {
     return _argb
   }
 
